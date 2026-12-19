@@ -46,6 +46,7 @@ import {
   getSetAvailability,
 } from "@/lib/schedule";
 import { buildGoogleCalendarUrl, buildIcsContent } from "@/lib/calendar";
+import { validateRussianInnChecksum } from "@/lib/inn";
 import { reachGoal } from "@/lib/analytics";
 import { useHallSelection } from "@/components/HallSelectionContext";
 import { ProposalModal } from "@/components/ProposalModal";
@@ -294,7 +295,7 @@ export function CalculatorSection({
     (hallId: HallId, datesCsv: string) => {
       const dates = datesCsv.split(",").filter(Boolean);
       if (dates.length === 0) return () => {};
-      let cancelled = false;
+      const controller = new AbortController();
 
       setLoadingDates((prev) => {
         const next = { ...prev };
@@ -309,7 +310,7 @@ export function CalculatorSection({
               `/api/availability?hallId=${encodeURIComponent(
                 hallId
               )}&date=${encodeURIComponent(targetDate)}`,
-              { cache: "no-store" }
+              { cache: "no-store", signal: controller.signal }
             );
             const data: DayAvailability | null = res.ok
               ? await res.json()
@@ -323,7 +324,7 @@ export function CalculatorSection({
           }
         })
       ).then((results) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         setBusyByDate((prev) => {
           const next = { ...prev };
           for (const item of results) {
@@ -341,7 +342,7 @@ export function CalculatorSection({
       });
 
       return () => {
-        cancelled = true;
+        controller.abort();
       };
     },
     []
@@ -357,11 +358,11 @@ export function CalculatorSection({
       setInnStatus(null);
       return;
     }
-    let cancelled = false;
-    fetch(`/api/inn?inn=${inn}`)
+    const controller = new AbortController();
+    fetch(`/api/inn?inn=${inn}`, { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (cancelled || !data) return;
+        if (controller.signal.aborted || !data) return;
         setInnStatus({
           checksumOk: Boolean(data.checksumOk),
           entityKind: String(data.entityKind ?? ""),
@@ -372,7 +373,7 @@ export function CalculatorSection({
       })
       .catch(() => {});
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [inn, payerType]);
 
@@ -826,6 +827,12 @@ export function CalculatorSection({
       if (innDigits.length !== 10 && innDigits.length !== 12) {
         setErrorMsg(
           "Для счёта укажите ИНН из 10 или 12 цифр."
+        );
+        return;
+      }
+      if (!validateRussianInnChecksum(innDigits)) {
+        setErrorMsg(
+          "Проверьте контрольные цифры ИНН — в номере есть опечатка."
         );
         return;
       }

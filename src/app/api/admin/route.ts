@@ -1,8 +1,16 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { cookies } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { NextResponse } from "next/server";
 import { HALLS, HallId, RENTAL_SETS, SetId } from "@/data/halls";
+import {
+  ADMIN_COOKIE_NAME,
+  ADMIN_SESSION_TTL_SECONDS,
+  createAdminSessionToken,
+  verifyAdminPassword,
+  verifyAdminSessionToken,
+  verifySameOriginRequest,
+} from "@/lib/admin-auth";
 import {
   cancelBookingWorkflow,
   confirmBookingWorkflow,
@@ -24,37 +32,29 @@ import {
   listVipOffers,
   setSetting,
 } from "@/lib/db";
+import { readJsonBodyWithLimit } from "@/lib/http";
 import { isGoogleCalendarConfigured } from "@/lib/google-calendar";
 import { formatRub, getHallById, getSetById } from "@/lib/pricing";
+import {
+  checkRateLimit,
+  clearRateLimitKey,
+  getClientIp,
+} from "@/lib/rate-limit";
 import {
   autoDiscoverTelegramChatId,
   sendTelegramMessage,
 } from "@/lib/telegram";
+import { deriveTelegramWebhookSecret } from "@/lib/telegram-security";
 
-const COOKIE_NAME = "admin_auth";
-
-/** Пароль задаётся только через ADMIN_PASSWORD. Значения по умолчанию нет. */
-function getExpectedPassword(): string | null {
-  const value = process.env.ADMIN_PASSWORD?.trim();
-  return value ? value : null;
-}
-
-/** В cookie лежит не пароль, а HMAC-токен от него. */
-function sessionToken(password: string): string {
-  return createHmac("sha256", password).update("admin-session").digest("hex");
-}
-
-function safeEqual(a: string, b: string): boolean {
-  const left = Buffer.from(a);
-  const right = Buffer.from(b);
-  return left.length === right.length && timingSafeEqual(left, right);
-}
+const ADMIN_LOGIN_LIMIT = {
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 5,
+};
 
 async function isAuthorized(): Promise<boolean> {
   const store = await cookies();
-  const val = store.get(COOKIE_NAME)?.value;
-  const password = getExpectedPassword();
-  return Boolean(password && val && safeEqual(val, sessionToken(password)));
+  const val = store.get(ADMIN_COOKIE_NAME)?.value;
+  return verifyAdminSessionToken(val);
 }
 
 function maskToken(token: string | null): string {
@@ -143,30 +143,76 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
-  const body = await request.json().catch(() => ({}));
+  if (!verifySameOriginRequest(request)) {
+    return NextResponse.json({ error: "Forbidden origin" }, { status: 403 });
+  }
+
+  const parsedBody = await readJsonBodyWithLimit(request, 64 * 1024);
+  if (!parsedBody.ok) {
+    return NextResponse.json(
+      { error: parsedBody.error },
+      { status: parsedBody.status }
+    );
+  }
+  const body = (
+    parsedBody.data && typeof parsedBody.data === "object" && !Array.isArray(parsedBody.data)
+      ? parsedBody.data
+      : {}
+  ) as Record<string, unknown>;
   const store = await cookies();
 
   if (body.action === "logout") {
-    store.delete(COOKIE_NAME);
+    store.delete(ADMIN_COOKIE_NAME);
     return NextResponse.json({ ok: true });
   }
 
   if (body.action === "login") {
-    const password = getExpectedPassword();
-    if (!password) {
+    const clientIp = getClientIp(request);
+    const loginLimit = checkRateLimit("admin_login", clientIp, ADMIN_LOGIN_LIMIT);
+    if (!loginLimit.allowed) {
       return NextResponse.json(
-        { error: "ADMIN_PASSWORD не задан на сервере" },
+        {
+          error: `Слишком много попыток входа. Повторите через ${loginLimit.retryAfterSeconds} сек.`,
+        },
+        {
+          status: 429,
+          headers: { "Retry-After": String(loginLimit.retryAfterSeconds) },
+        }
+      );
+    }
+
+    const authCheck = verifyAdminPassword(String(body.password ?? ""));
+    if (authCheck.misconfigured) {
+      return NextResponse.json(
+        {
+          error:
+            "В переменных окружения сервера не задан ADMIN_PASSWORD (или ADMIN_PASSWORD_SHA256).",
+        },
         { status: 503 }
       );
     }
-    if (!safeEqual(String(body.password ?? ""), password)) {
-      return NextResponse.json({ error: "Неверный код доступа" }, { status: 401 });
+    if (!authCheck.ok) {
+      return NextResponse.json(
+        { error: "Неверный код доступа" },
+        { status: 401 }
+      );
     }
-    store.set(COOKIE_NAME, sessionToken(password), {
+
+    const sessionToken = createAdminSessionToken();
+    if (!sessionToken) {
+      return NextResponse.json(
+        { error: "Ошибка инициализации сессии администратора" },
+        { status: 503 }
+      );
+    }
+
+    clearRateLimitKey("admin_login", clientIp);
+    store.set(ADMIN_COOKIE_NAME, sessionToken, {
       httpOnly: true,
-      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "strict",
       path: "/",
-      maxAge: 60 * 60 * 24 * 7,
+      maxAge: ADMIN_SESSION_TTL_SECONDS,
     });
     return NextResponse.json({ ok: true });
   }
@@ -239,7 +285,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const randomCode = Math.random().toString(36).slice(2, 7);
+    const randomCode = randomBytes(6).toString("hex");
     const customSlug = String(body.slug ?? "")
       .trim()
       .toLowerCase()
@@ -352,7 +398,7 @@ export async function POST(request: Request) {
         webhookUrl: null,
         chatId: "",
         tgError:
-          "Токен сохранён! Теперь откройте @your_bot в Telegram, нажмите «Запустить» (/start) — бот сразу ответит вам и сам привяжет ваш Chat ID.",
+          "Токен сохранён! Теперь откройте @example_booking_bot в Telegram, нажмите «Запустить» (/start) — бот сразу ответит вам и сам привяжет ваш Chat ID.",
         maskedToken: maskToken(nextToken),
       });
     }
@@ -363,10 +409,10 @@ export async function POST(request: Request) {
     let webhookUrl: string | null = null;
     if (httpsOrigin) {
       webhookUrl = `${httpsOrigin}/api/telegram/webhook`;
-      const webhookPayload: Record<string, string> = { url: webhookUrl };
-      if (process.env.TELEGRAM_WEBHOOK_SECRET) {
-        webhookPayload.secret_token = process.env.TELEGRAM_WEBHOOK_SECRET;
-      }
+      const webhookPayload: Record<string, string> = {
+        url: webhookUrl,
+        secret_token: deriveTelegramWebhookSecret(nextToken),
+      };
 
       try {
         const whRes = await fetch(
@@ -379,6 +425,11 @@ export async function POST(request: Request) {
         );
         const whJson = await whRes.json();
         webhookSet = Boolean(whJson.ok);
+        if (webhookSet) {
+          await setSetting("telegram_webhook_secret_enabled", "true").catch(
+            () => {}
+          );
+        }
       } catch {
         webhookSet = false;
       }
@@ -518,11 +569,21 @@ export async function POST(request: Request) {
 }
 
 export async function PATCH(request: Request) {
+  if (!verifySameOriginRequest(request)) {
+    return NextResponse.json({ error: "Forbidden origin" }, { status: 403 });
+  }
   if (!(await isAuthorized())) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const body = await request.json();
+  const parsedBody = await readJsonBodyWithLimit(request, 32 * 1024);
+  if (!parsedBody.ok) {
+    return NextResponse.json(
+      { error: parsedBody.error },
+      { status: parsedBody.status }
+    );
+  }
+  const body = (parsedBody.data ?? {}) as Record<string, unknown>;
   const bookingId = String(body.bookingId ?? "");
   const status = body.status as BookingStatus;
 
@@ -570,11 +631,21 @@ export async function PATCH(request: Request) {
 }
 
 export async function PUT(request: Request) {
+  if (!verifySameOriginRequest(request)) {
+    return NextResponse.json({ error: "Forbidden origin" }, { status: 403 });
+  }
   if (!(await isAuthorized())) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const body = await request.json();
+  const parsedBody = await readJsonBodyWithLimit(request, 32 * 1024);
+  if (!parsedBody.ok) {
+    return NextResponse.json(
+      { error: parsedBody.error },
+      { status: parsedBody.status }
+    );
+  }
+  const body = (parsedBody.data ?? {}) as Record<string, unknown>;
   const hallId = body.hallId as HallId;
   const date = String(body.date ?? "");
   const startHour = Number(body.startHour);
@@ -605,6 +676,9 @@ export async function PUT(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  if (!verifySameOriginRequest(request)) {
+    return NextResponse.json({ error: "Forbidden origin" }, { status: 403 });
+  }
   if (!(await isAuthorized())) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }

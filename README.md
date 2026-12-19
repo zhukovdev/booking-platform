@@ -18,7 +18,7 @@
 
 ## Стек
 
-Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS 4, Supabase (PostgreSQL), Telegram Bot API, Google Calendar API, Vercel.
+Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS 4, Zod, Vitest, Supabase (PostgreSQL), Telegram Bot API, Google Calendar API, Vercel.
 
 ## Структура
 
@@ -26,18 +26,21 @@ Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS 4, Supabase (Postgre
 src/app/           страницы и API-маршруты
 src/components/    интерфейс: калькулятор, галерея, админка
 src/data/          залы, тарифы, опции (единый источник данных)
-src/lib/           цены, расписание, Supabase, Telegram, календарь
+src/lib/           цены, расписание, Zod-схемы, авторизация, Supabase, Telegram
 supabase/          схема БД и миграции
+tests/             модульные тесты тарифов, расписания, ИНН и безопасности
 SPEC.md            спецификация проекта
 DEPLOY.md          инструкция по развёртыванию
 ```
 
-## Запуск
+## Запуск и проверка
 
 ```bash
 npm install
 cp .env.example .env.local   # заполните переменные
 npm run dev
+npm test                     # тесты Vitest
+npm run typecheck            # строгая проверка типов
 ```
 
 Приложение откроется на `http://localhost:3000`.
@@ -64,7 +67,8 @@ npm run dev
 - Отзывы: `REVIEWS` в `src/data/halls.ts`.
 - Политика конфиденциальности: `src/app/privacy/page.tsx`. Проверьте её у юриста под вашу площадку.
 
-## Ограничения
+## Безопасность и ограничения
 
-- Автоматических тестов в проекте нет.
-- Админ-панель защищена одним паролем. Для многопользовательской работы нужна полноценная авторизация.
+- Подтверждённые слоты защищены от гонок частичным `UNIQUE`-индексом и `SELECT ... FOR UPDATE` в PostgreSQL; при ошибке записи в Supabase API возвращает `503` с откатом частичных строк без тихого сброса в память serverless-инстанса.
+- Админ-панель использует подписанные `HMAC-SHA256` сессионные `HttpOnly` cookie (`SameSite=Strict`), сравнение хешей через `timingSafeEqual`, защиту от брутфорса и проверку `Origin`. Для многопользовательской работы с ролями потребуется отдельная таблица пользователей или Supabase Auth.
+- Telegram-webhook проверяет `X-Telegram-Bot-Api-Secret-Token` в константное время; входящие тела запросов валидируются схемами Zod с ограничением размера payload.

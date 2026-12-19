@@ -42,13 +42,13 @@ interface MemoryStore {
 
 declare global {
   // eslint-disable-next-line no-var
-  var __arendazalaMem: MemoryStore | undefined;
+  var __bookingPlatformMem: MemoryStore | undefined;
 }
 
 function getMem(): MemoryStore {
-  if (!globalThis.__arendazalaMem) {
+  if (!globalThis.__bookingPlatformMem) {
     const now = new Date().toISOString();
-    globalThis.__arendazalaMem = {
+    globalThis.__bookingPlatformMem = {
       bookings: [],
       blocks: [],
       settings: {
@@ -65,7 +65,7 @@ function getMem(): MemoryStore {
           startTime: "09:00",
           endTime: "19:00",
           organizerNote:
-            "Сбор участников с 09:00 на 2 этаже исторического здания на ул. Примерная, 1.",
+            "Сбор участников с 09:00 на 2 этаже исторического здания на ул. Примерная, 8.",
           createdAt: now,
         },
       },
@@ -89,7 +89,23 @@ function getMem(): MemoryStore {
       nextBlockId: 1,
     };
   }
-  return globalThis.__arendazalaMem;
+  return globalThis.__bookingPlatformMem;
+}
+
+export class DatabaseOperationError extends Error {
+  readonly scope: string;
+
+  constructor(scope: string, cause?: unknown) {
+    const detail =
+      cause instanceof Error
+        ? cause.message
+        : typeof cause === "object" && cause !== null && "message" in cause
+          ? String((cause as { message: unknown }).message)
+          : String(cause ?? "Unknown database error");
+    super(`[${scope}] ${detail}`);
+    this.name = "DatabaseOperationError";
+    this.scope = scope;
+  }
 }
 
 function logDbError(scope: string, error: unknown): void {
@@ -278,15 +294,15 @@ export async function createBooking(
 
     if (error || !data) {
       logDbError("createBooking", error);
-      // Graceful fallback into memory so a live client booking never fails with 500
-      getMem().bookings.unshift(record);
-      return record;
+      throw new DatabaseOperationError("createBooking", error);
     }
     return mapBookingRow(data);
   } catch (err) {
+    if (err instanceof DatabaseOperationError) {
+      throw err;
+    }
     logDbError("createBooking", err);
-    getMem().bookings.unshift(record);
-    return record;
+    throw new DatabaseOperationError("createBooking", err);
   }
 }
 
@@ -304,12 +320,12 @@ export async function getBookingById(id: string): Promise<BookingRecord | null> 
       .maybeSingle();
     if (error) {
       logDbError("getBookingById", error);
-      return getMem().bookings.find((b) => b.id === id) ?? null;
+      return null;
     }
     return data ? mapBookingRow(data) : null;
   } catch (err) {
     logDbError("getBookingById", err);
-    return getMem().bookings.find((b) => b.id === id) ?? null;
+    return null;
   }
 }
 
@@ -327,12 +343,12 @@ export async function listBookings(limit = 100): Promise<BookingRecord[]> {
       .limit(limit);
     if (error) {
       logDbError("listBookings", error);
-      return getMem().bookings.slice(0, limit);
+      return [];
     }
     return (data ?? []).map(mapBookingRow);
   } catch (err) {
     logDbError("listBookings", err);
-    return getMem().bookings.slice(0, limit);
+    return [];
   }
 }
 
@@ -1017,11 +1033,10 @@ export async function deleteManualBlock(id: number): Promise<void> {
     return;
   }
 
-  try {
-    const { error } = await sb.from("manual_blocks").delete().eq("id", id);
-    if (error) logDbError("deleteManualBlock", error);
-  } catch (err) {
-    logDbError("deleteManualBlock", err);
+  const { error } = await sb.from("manual_blocks").delete().eq("id", id);
+  if (error) {
+    logDbError("deleteManualBlock", error);
+    throw new DatabaseOperationError("deleteManualBlock", error);
   }
 }
 
@@ -1370,25 +1385,20 @@ export async function acceptVipOffer(
     return offer;
   }
 
-  try {
-    const { data, error } = await sb
-      .from("vip_offers")
-      .update({
-        status: "accepted",
-        client_contact: clientContact,
-        accepted_at: acceptedAt,
-      })
-      .eq("slug", slug)
-      .select("*")
-      .maybeSingle();
+  const { data, error } = await sb
+    .from("vip_offers")
+    .update({
+      status: "accepted",
+      client_contact: clientContact,
+      accepted_at: acceptedAt,
+    })
+    .eq("slug", slug)
+    .select("*")
+    .maybeSingle();
 
-    if (error) {
-      logDbError("acceptVipOffer", error);
-      return null;
-    }
-    return data ? mapVipOfferRow(data) : null;
-  } catch (err) {
-    logDbError("acceptVipOffer", err);
-    return null;
+  if (error) {
+    logDbError("acceptVipOffer", error);
+    throw new DatabaseOperationError("acceptVipOffer", error);
   }
+  return data ? mapVipOfferRow(data) : null;
 }

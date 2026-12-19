@@ -3,11 +3,19 @@ import {
   CLEANING_FEE_RUB,
   HallId,
   PRINT_PACK_OPTIONS,
-  RENTAL_SETS,
   SEATING_FORMATS,
   SeatingFormat,
   SetId,
 } from "@/data/halls";
+import { generateBookingId } from "@/lib/booking-id";
+import {
+  DatabaseOperationError,
+  createBooking,
+  deleteBookingById,
+  isPrintPackEnabled,
+} from "@/lib/db";
+import { readJsonBodyWithLimit } from "@/lib/http";
+import { normalizeInn } from "@/lib/inn";
 import {
   DaySetSelection,
   calculateSetRentalPrice,
@@ -19,9 +27,13 @@ import {
   hasMiddayGap,
   normalizeDaySelections,
 } from "@/lib/pricing";
-import { createBooking, isPrintPackEnabled } from "@/lib/db";
+import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
 import { isRangeAvailable } from "@/lib/schedule";
 import { getHallDayAvailability } from "@/lib/schedule.server";
+import {
+  BookingRequestSchema,
+  normalizeSeatingInput,
+} from "@/lib/schemas";
 import {
   buildVenueCrossBookingDigest,
   sendTelegramMessage,
@@ -50,23 +62,10 @@ export interface BookingPayload {
   website?: string;
 }
 
-const rateLimitMap = new Map<string, number[]>();
-const WINDOW_MS = 10 * 60 * 1000;
-const MAX_REQUESTS = 10;
-
-function checkRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const prev = (rateLimitMap.get(ip) ?? []).filter(
-    (ts) => now - ts < WINDOW_MS
-  );
-  if (prev.length >= MAX_REQUESTS) {
-    rateLimitMap.set(ip, prev);
-    return false;
-  }
-  prev.push(now);
-  rateLimitMap.set(ip, prev);
-  return true;
-}
+const BOOKING_RATE_LIMIT = {
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 10,
+};
 
 function formatDateRu(isoDate: string): string {
   const [y, m, d] = isoDate.split("-");
@@ -75,53 +74,81 @@ function formatDateRu(isoDate: string): string {
 }
 
 export async function POST(request: Request) {
+  const requestId = crypto.randomUUID();
+
   try {
-    const ip =
-      request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "local";
-    if (!checkRateLimit(ip)) {
+    const ip = getClientIp(request);
+    const limit = checkRateLimit("booking", ip, BOOKING_RATE_LIMIT);
+    const baseHeaders: Record<string, string> = {
+      "X-Request-Id": requestId,
+      "X-RateLimit-Limit": String(limit.limit),
+      "X-RateLimit-Remaining": String(limit.remaining),
+    };
+
+    if (!limit.allowed) {
       return NextResponse.json(
         {
           error:
             "Слишком много запросов. Подождите пару минут или позвоните нам.",
         },
-        { status: 429 }
+        {
+          status: 429,
+          headers: {
+            ...baseHeaders,
+            "Retry-After": String(limit.retryAfterSeconds),
+          },
+        }
       );
     }
 
-    const body = (await request.json()) as Partial<BookingPayload>;
-
-    if (body.website && body.website.trim().length > 0) {
-      return NextResponse.json({ error: "Spam detected" }, { status: 400 });
+    const rawBody = await readJsonBodyWithLimit(request, 64 * 1024);
+    if (!rawBody.ok) {
+      return NextResponse.json(
+        { error: rawBody.error },
+        { status: rawBody.status, headers: baseHeaders }
+      );
     }
 
+    // Honeypot check before schema validation
     if (
-      !body.hallId ||
-      !["alpha", "beta", "maly"].includes(body.hallId)
+      rawBody.data &&
+      typeof rawBody.data === "object" &&
+      "website" in rawBody.data &&
+      typeof (rawBody.data as { website?: unknown }).website === "string" &&
+      (rawBody.data as { website: string }).website.trim().length > 0
     ) {
-      return NextResponse.json({ error: "Некорректный зал" }, { status: 400 });
+      return NextResponse.json(
+        { error: "Spam detected" },
+        { status: 400, headers: baseHeaders }
+      );
     }
+
+    const parsed = BookingRequestSchema.safeParse(rawBody.data);
+    if (!parsed.success) {
+      const firstError =
+        parsed.error.issues[0]?.message ?? "Проверьте заполненные поля формы";
+      return NextResponse.json(
+        { error: firstError },
+        { status: 400, headers: baseHeaders }
+      );
+    }
+
+    const body = parsed.data;
 
     let rawSelections: DaySetSelection[] = [];
-    if (Array.isArray(body.daySelections) && body.daySelections.length > 0) {
+    if (body.daySelections && body.daySelections.length > 0) {
       rawSelections = body.daySelections;
-    } else if (body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date)) {
-      const validSetIds = RENTAL_SETS.map((s) => s.id);
-      const fallbackSets = Array.isArray(body.sets)
-        ? body.sets.filter((s): s is SetId => validSetIds.includes(s))
-        : (["morning"] as SetId[]);
-      rawSelections = [
-        {
-          date: body.date,
-          setIds: fallbackSets.length > 0 ? fallbackSets : ["morning"],
-        },
-      ];
+    } else if (body.date) {
+      const fallbackSets: SetId[] =
+        body.sets && body.sets.length > 0 ? body.sets : ["morning"];
+      rawSelections = [{ date: body.date, setIds: fallbackSets }];
     }
 
     const daySelections = normalizeDaySelections(rawSelections).slice(0, 7);
     if (daySelections.length === 0) {
       return NextResponse.json(
         { error: "Выберите дату и хотя бы один сет мероприятия" },
-        { status: 400 }
+        { status: 400, headers: baseHeaders }
       );
     }
     if (daySelections.some((d) => hasMiddayGap(d.setIds))) {
@@ -130,46 +157,18 @@ export async function POST(request: Request) {
           error:
             "Бронирование в течение одного дня доступно только подряд, без разрыва в середине дня",
         },
-        { status: 400 }
+        { status: 400, headers: baseHeaders }
       );
     }
 
-    if (!body.name || body.name.trim().length < 2) {
-      return NextResponse.json({ error: "Укажите ваше имя" }, { status: 400 });
-    }
-    const phoneDigits = (body.phone ?? "").replace(/\D/g, "");
-    if (phoneDigits.length < 10) {
-      return NextResponse.json(
-        { error: "Укажите корректный номер телефона" },
-        { status: 400 }
-      );
-    }
-    if (body.payerType === "company") {
-      const innDigits = (body.inn ?? "").replace(/\D/g, "");
-      if (innDigits.length !== 10 && innDigits.length !== 12) {
-        return NextResponse.json(
-          { error: "ИНН должен содержать 10 или 12 цифр" },
-          { status: 400 }
-        );
-      }
-    }
-
-    const guests = Math.max(
-      1,
-      Math.min(60, Math.round(Number(body.guests ?? 18)))
-    );
-    const addons = Array.isArray(body.addons)
-      ? body.addons.map(String).filter((a) => !a.startsWith("__meta:"))
-      : [];
+    const guests = body.guests;
+    const addons = body.addons.filter((a) => !a.startsWith("__meta:"));
     const setupNote =
-      addons.includes("custom_setup") && typeof body.setupNote === "string"
+      addons.includes("custom_setup") && body.setupNote
         ? body.setupNote.trim().slice(0, 400)
         : "";
     const printEnabled = await isPrintPackEnabled();
-    const printItems =
-      printEnabled && Array.isArray(body.printItems)
-        ? body.printItems.map(String)
-        : [];
+    const printItems = printEnabled ? body.printItems : [];
 
     const breakdown = calculateSetRentalPrice(
       body.hallId,
@@ -181,7 +180,7 @@ export async function POST(request: Request) {
     if (breakdown.pools.length === 0) {
       return NextResponse.json(
         { error: "Выберите хотя бы один сет аренды" },
-        { status: 400 }
+        { status: 400, headers: baseHeaders }
       );
     }
 
@@ -192,7 +191,7 @@ export async function POST(request: Request) {
     const availabilityEntries = await Promise.all(
       uniqueDates.map(async (d) => ({
         date: d,
-        availability: await getHallDayAvailability(body.hallId!, d),
+        availability: await getHallDayAvailability(body.hallId, d),
       }))
     );
     const availabilityMap = new Map(
@@ -211,16 +210,13 @@ export async function POST(request: Request) {
               pool.date
             )} только что заняли или поставили в резерв. Обновите выбор сетов.`,
           },
-          { status: 409 }
+          { status: 409, headers: baseHeaders }
         );
       }
     }
 
-    const baseBookingId = `SH8-${Date.now().toString().slice(-6)}`;
-    const rawSeating = String(body.seating ?? "negotiations");
-    const seating = (
-      rawSeating === "roundtable" ? "negotiations" : rawSeating
-    ) as SeatingFormat;
+    const baseBookingId = generateBookingId("site");
+    const seating = normalizeSeatingInput(body.seating);
     const seatingLabel =
       SEATING_FORMATS.find((s) => s.id === seating)?.label ?? "Переговоры";
     const wantIndividualTerms =
@@ -228,7 +224,7 @@ export async function POST(request: Request) {
       Boolean(body.requestIndividualTerms);
 
     const innClean =
-      body.payerType === "company" ? (body.inn ?? "").replace(/\D/g, "") : null;
+      body.payerType === "company" ? normalizeInn(body.inn ?? "") : null;
     const companyNameClean =
       body.payerType === "company" && body.companyName?.trim()
         ? body.companyName.trim()
@@ -260,51 +256,75 @@ export async function POST(request: Request) {
       }
     }
 
-    const sumSecondary = nonPrimaryShares.reduce((a, b) => a + b, 0);
-    const primaryTotalRub = Math.max(0, breakdown.grandTotal - sumSecondary);
+    const sumNonPrimary = nonPrimaryShares.reduce((a, b) => a + b, 0);
+    const primaryTotal = Math.max(0, breakdown.grandTotal - sumNonPrimary);
     const createdAtIso = new Date().toISOString();
 
-    for (let idx = 0; idx < breakdown.pools.length; idx++) {
-      const pool = breakdown.pools[idx];
-      const rowId =
-        breakdown.pools.length === 1
-          ? baseBookingId
-          : `${baseBookingId}-${idx + 1}`;
-      const rowTotal =
-        idx === 0 ? primaryTotalRub : nonPrimaryShares[idx - 1];
+    const insertedRowIds: string[] = [];
+    try {
+      for (let idx = 0; idx < breakdown.pools.length; idx++) {
+        const pool = breakdown.pools[idx];
+        const rowId =
+          breakdown.pools.length === 1
+            ? baseBookingId
+            : `${baseBookingId}-${idx + 1}`;
+        const rowTotal = idx === 0 ? primaryTotal : nonPrimaryShares[idx - 1];
 
-      const encodedAddons = encodeBookingAddonsWithMeta({
-        addonIds: addons,
-        poolSetIds: pool.setIds,
-        groupId: breakdown.pools.length > 1 ? baseBookingId : undefined,
-        totalSetsInBooking: breakdown.totalSets,
-        requestIndividualTerms: wantIndividualTerms,
-        setupNote: idx === 0 ? setupNote : undefined,
-      });
+        const encodedAddons = encodeBookingAddonsWithMeta({
+          addonIds: addons,
+          poolSetIds: pool.setIds,
+          groupId: breakdown.pools.length > 1 ? baseBookingId : undefined,
+          totalSetsInBooking: breakdown.totalSets,
+          requestIndividualTerms: wantIndividualTerms,
+          setupNote: idx === 0 ? setupNote : undefined,
+        });
 
-      await createBooking({
-        id: rowId,
-        groupId: baseBookingId,
-        source: "site",
-        hallId: body.hallId,
-        date: pool.date,
-        startTime: pool.startTime,
-        hours: pool.hours,
-        guests,
-        seating,
-        addons: encodedAddons,
-        printItems: idx === 0 ? printItems : [],
-        payerType: body.payerType === "company" ? "company" : "individual",
-        inn: innClean,
-        companyName: companyNameClean,
-        customerName: body.name.trim(),
-        customerPhone: body.phone!,
-        contactMethod: body.contactMethod ?? "telegram",
-        totalRub: rowTotal,
-        status: "pending",
-        eventSlug: null,
-        createdAt: createdAtIso,
-      });
+        await createBooking({
+          id: rowId,
+          groupId: baseBookingId,
+          source: "site",
+          hallId: body.hallId,
+          date: pool.date,
+          startTime: pool.startTime,
+          hours: pool.hours,
+          guests,
+          seating,
+          addons: encodedAddons,
+          printItems: idx === 0 ? printItems : [],
+          payerType: body.payerType,
+          inn: innClean,
+          companyName: companyNameClean,
+          customerName: body.name,
+          customerPhone: body.phone,
+          contactMethod: body.contactMethod,
+          totalRub: rowTotal,
+          status: "pending",
+          eventSlug: null,
+          createdAt: createdAtIso,
+        });
+        insertedRowIds.push(rowId);
+      }
+    } catch (dbErr) {
+      // Roll back partially inserted rows if a multi-pool booking failed midway
+      await Promise.allSettled(
+        insertedRowIds.map((id) => deleteBookingById(id))
+      );
+
+      if (dbErr instanceof DatabaseOperationError) {
+        console.error("[BookingAPI:DatabaseUnavailable]", {
+          requestId,
+          bookingId: baseBookingId,
+          message: dbErr.message,
+        });
+        return NextResponse.json(
+          {
+            error:
+              "Сервис бронирования временно недоступен. Пожалуйста, повторите отправку через минуту или позвоните нам.",
+          },
+          { status: 503, headers: baseHeaders }
+        );
+      }
+      throw dbErr;
     }
 
     const scheduleLines = breakdown.daySelections.map((d) => {
@@ -368,7 +388,7 @@ export async function POST(request: Request) {
       `Итого расчёт: ${breakdown.hasFromPriceAddons ? "от " : ""}${formatRub(
         breakdown.grandTotal
       )}${breakdown.hasOnRequestAddons ? " + опции по запросу" : ""}`,
-      `Контакт: ${body.name.trim()}, ${body.phone} (${body.contactMethod})`,
+      `Контакт: ${body.name}, ${body.phone} (${body.contactMethod})`,
       venueDigest ? `\n${venueDigest}` : null,
     ]
       .filter(Boolean)
@@ -398,18 +418,21 @@ export async function POST(request: Request) {
         : []),
     ]);
 
-    return NextResponse.json({
-      ok: true,
-      bookingId: baseBookingId,
-      total: breakdown.grandTotal,
-      summaryText,
-      telegramDispatched,
-    });
+    return NextResponse.json(
+      {
+        ok: true,
+        bookingId: baseBookingId,
+        total: breakdown.grandTotal,
+        summaryText,
+        telegramDispatched,
+      },
+      { headers: baseHeaders }
+    );
   } catch (err) {
-    console.error("[BookingAdapter:Error]", err);
+    console.error("[BookingAPI:UnhandledError]", { requestId, err });
     return NextResponse.json(
       { error: "Не удалось обработать заявку. Попробуйте ещё раз." },
-      { status: 500 }
+      { status: 500, headers: { "X-Request-Id": requestId } }
     );
   }
 }

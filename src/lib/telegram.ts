@@ -441,7 +441,7 @@ async function isAuthorizedTelegramContext(
   incomingChatId: string,
   fromUserId?: number | string
 ): Promise<boolean> {
-  if (!configuredChatId) return true;
+  if (!configuredChatId) return false;
   if (String(incomingChatId) === String(configuredChatId)) return true;
   if (!fromUserId) return false;
 

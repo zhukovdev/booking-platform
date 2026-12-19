@@ -17,7 +17,9 @@
 2. В **Settings → Environment Variables** задайте:
    - `SUPABASE_URL`
    - `SUPABASE_SERVICE_ROLE_KEY`
-   - `ADMIN_PASSWORD` (обязательно, значения по умолчанию нет)
+   - `ADMIN_PASSWORD` — надёжный пароль для `/admin` (обязателен в production; альтернативно можно задать `ADMIN_PASSWORD_SHA256`)
+   - `ADMIN_SESSION_SECRET` (опционально — отдельный ключ HMAC-подписи сессионных cookie)
+   - `TELEGRAM_WEBHOOK_SECRET` (опционально — если не задан, секрет для `X-Telegram-Bot-Api-Secret-Token` выводится автоматически через HMAC-SHA256 от токена бота при регистрации Webhook)
    - `NEXT_PUBLIC_SITE_URL` (опционально, например `https://example.com`)
 3. Нажмите **Deploy**.
 

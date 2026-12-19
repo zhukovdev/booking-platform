@@ -1,12 +1,8 @@
 import { NextResponse } from "next/server";
-import {
-  HallId,
-  RENTAL_SETS,
-  SEATING_FORMATS,
-  SeatingFormat,
-  SetId,
-} from "@/data/halls";
+import { SEATING_FORMATS, SetId } from "@/data/halls";
 import { isPrintPackEnabled, logProposalEvent } from "@/lib/db";
+import { readJsonBodyWithLimit } from "@/lib/http";
+import { normalizeInn } from "@/lib/inn";
 import {
   DaySetSelection,
   calculateSetRentalPrice,
@@ -17,29 +13,58 @@ import {
   hasMiddayGap,
   normalizeDaySelections,
 } from "@/lib/pricing";
+import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import {
+  ProposalRequestSchema,
+  normalizeSeatingInput,
+} from "@/lib/schemas";
 import { sendTelegramMessage } from "@/lib/telegram";
 
 export const dynamic = "force-dynamic";
 
+const PROPOSAL_RATE_LIMIT = {
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 15,
+};
+
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const hallId = body.hallId as HallId;
-    if (!["alpha", "beta", "maly"].includes(hallId)) {
-      return NextResponse.json({ error: "Invalid hallId" }, { status: 400 });
+    const ip = getClientIp(request);
+    const limit = checkRateLimit("proposals", ip, PROPOSAL_RATE_LIMIT);
+    if (!limit.allowed) {
+      return NextResponse.json(
+        { error: "Слишком много запросов формирования КП" },
+        {
+          status: 429,
+          headers: { "Retry-After": String(limit.retryAfterSeconds) },
+        }
+      );
     }
 
+    const rawBody = await readJsonBodyWithLimit(request, 64 * 1024);
+    if (!rawBody.ok) {
+      return NextResponse.json(
+        { error: rawBody.error },
+        { status: rawBody.status }
+      );
+    }
+
+    const parsed = ProposalRequestSchema.safeParse(rawBody.data);
+    if (!parsed.success) {
+      const msg = parsed.error.issues[0]?.message ?? "Некорректные параметры КП";
+      return NextResponse.json({ error: msg }, { status: 400 });
+    }
+
+    const body = parsed.data;
+    const hallId = body.hallId;
+
     let rawSelections: DaySetSelection[] = [];
-    if (Array.isArray(body.daySelections) && body.daySelections.length > 0) {
+    if (body.daySelections && body.daySelections.length > 0) {
       rawSelections = body.daySelections;
     } else if (body.date) {
-      const validIds = RENTAL_SETS.map((s) => s.id);
-      const fallbackSets = Array.isArray(body.sets)
-        ? body.sets.filter((s: unknown): s is SetId =>
-            validIds.includes(s as SetId)
-          )
-        : (["morning"] as SetId[]);
-      rawSelections = [{ date: String(body.date), setIds: fallbackSets }];
+      const fallbackSets: SetId[] =
+        body.sets && body.sets.length > 0 ? body.sets : ["morning"];
+      rawSelections = [{ date: body.date, setIds: fallbackSets }];
     }
 
     const daySelections = normalizeDaySelections(rawSelections);
@@ -56,31 +81,17 @@ export async function POST(request: Request) {
       );
     }
 
-    const guests = Math.max(
-      1,
-      Math.min(60, Math.round(Number(body.guests ?? 18)))
-    );
-    const rawSeating = String(body.seating ?? "negotiations");
-    const seating = (
-      rawSeating === "roundtable" ? "negotiations" : rawSeating
-    ) as SeatingFormat;
-    const addons = Array.isArray(body.addons)
-      ? (body.addons as unknown[])
-          .map(String)
-          .filter((a: string) => !a.startsWith("__meta:"))
-      : [];
-    const setupNote =
-      typeof body.setupNote === "string" ? body.setupNote.trim() : "";
+    const guests = body.guests;
+    const seating = normalizeSeatingInput(body.seating);
+    const addons = body.addons.filter((a) => !a.startsWith("__meta:"));
+    const setupNote = body.setupNote ? body.setupNote.trim() : "";
     const requestIndividualTerms = Boolean(body.requestIndividualTerms);
 
     const printEnabled = await isPrintPackEnabled();
-    const printItems =
-      printEnabled && Array.isArray(body.printItems)
-        ? body.printItems.map(String)
-        : [];
-    const payerType = body.payerType === "company" ? "company" : "individual";
-    const inn = body.inn ? String(body.inn).replace(/\D/g, "") : null;
-    const companyName = body.companyName ? String(body.companyName).trim() : null;
+    const printItems = printEnabled ? body.printItems : [];
+    const payerType = body.payerType;
+    const inn = body.inn ? normalizeInn(body.inn) || null : null;
+    const companyName = body.companyName ? body.companyName.trim() : null;
 
     const breakdown = calculateSetRentalPrice(
       hallId,

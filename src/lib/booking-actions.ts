@@ -1,4 +1,5 @@
 import { revalidatePath } from "next/cache";
+import { generateBookingId } from "@/lib/booking-id";
 import {
   ADDON_OPTIONS,
   HallId,
@@ -377,7 +378,7 @@ export async function createManualConfirmedBookingWorkflow(
     []
   );
 
-  const baseBookingId = `SH8-M${Date.now().toString().slice(-6)}`;
+  const baseBookingId = generateBookingId("manual");
   const customerName =
     (input.customerName ?? "").trim() || "Бронь по телефону";
   const customerPhone =
