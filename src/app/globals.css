@@ -1,0 +1,87 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #F6F4EF;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #EDEAE2;
+  --bg-obsidian: #181715;
+  --border-hairline: #DDD8CE;
+  --border-dark: #2E2C28;
+  --text-primary: #1A1917;
+  --text-secondary: #635F58;
+  --text-ivory: #F6F4EF;
+  --text-warm-muted: #A6A096;
+  --accent: #7F291E;
+  --accent-warm: #C97A6A;
+  --status-success: #2E5E4E;
+}
+
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-subtle: var(--bg-subtle);
+  --color-obsidian: var(--bg-obsidian);
+  --color-hairline: var(--border-hairline);
+  --color-darkline: var(--border-dark);
+  --color-ink: var(--text-primary);
+  --color-muted: var(--text-secondary);
+  --color-ivory: var(--text-ivory);
+  --color-warm-muted: var(--text-warm-muted);
+  --color-accent: var(--accent);
+  --color-accent-warm: var(--accent-warm);
+  --color-success: var(--status-success);
+
+  --font-serif: var(--font-cormorant), Georgia, "Times New Roman", serif;
+  --font-sans: var(--font-golos), -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  overflow-x: clip;
+}
+
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-golos), -apple-system, BlinkMacSystemFont, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: clip;
+}
+
+.tabular-nums {
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
+/* Мягкая тёплая компенсация холодного офисного света на исходных фото залов */
+.photo-warm {
+  filter: sepia(0.07) saturate(0.93) contrast(1.03) brightness(0.99);
+}
+
+::selection {
+  background-color: #7F291E;
+  color: #FFFFFF;
+}
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .printable-proposal,
+  .printable-proposal * {
+    visibility: visible;
+  }
+  .printable-proposal {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    background: #FFFFFF !important;
+    border: none !important;
+    padding: 24px !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+}
