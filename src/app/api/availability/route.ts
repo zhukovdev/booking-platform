@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { DatabaseOperationError } from "@/lib/db";
 import { getHallDayAvailability } from "@/lib/schedule.server";
 import { AvailabilityQuerySchema } from "@/lib/schemas";
 
@@ -22,13 +23,23 @@ export async function GET(request: Request) {
     );
   }
 
-  const availability = await getHallDayAvailability(
-    parsed.data.hallId,
-    parsed.data.date
-  );
-  return NextResponse.json(availability, {
-    headers: {
-      "Cache-Control": "no-store",
-    },
-  });
+  try {
+    const availability = await getHallDayAvailability(
+      parsed.data.hallId,
+      parsed.data.date
+    );
+    return NextResponse.json(availability, {
+      headers: {
+        "Cache-Control": "no-store",
+      },
+    });
+  } catch (err) {
+    if (err instanceof DatabaseOperationError) {
+      return NextResponse.json(
+        { error: "Сервис расписания временно недоступен" },
+        { status: 503, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    throw err;
+  }
 }

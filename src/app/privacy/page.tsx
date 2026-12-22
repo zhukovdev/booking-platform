@@ -1,9 +1,11 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { SITE_CONTACTS } from "@/data/halls";
+import { buildPrivacyMetadata } from "@/lib/seo-metadata";
 
-export const metadata = {
-  title: "Политика конфиденциальности — Площадка",
-};
+export function generateMetadata(): Metadata {
+  return buildPrivacyMetadata();
+}
 
 export default function PrivacyPage() {
   return (

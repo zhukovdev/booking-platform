@@ -1,6 +1,5 @@
 import { HallId } from "@/data/halls";
 import {
-  isSupabaseConfigured,
   listActiveBookingsForHallDate,
   listManualBlocksForHallDate,
 } from "@/lib/db";
@@ -12,7 +11,7 @@ function timeStrToDecimal(timeStr: string): number {
 }
 
 /**
- * Возвращает реальную занятость зала на дату строго из Supabase
+ * Возвращает реальную занятость зала на дату строго из PostgreSQL
  * (активные заявки: pending = Холд, confirmed = Забронировано + ручные блокировки).
  * Режим сетов площадки: 09:00–23:00.
  */
@@ -48,7 +47,7 @@ export async function getHallDayAvailability(
   return {
     hallId,
     date,
-    source: isSupabaseConfigured() ? "supabase" : "memory-demo",
+    source: "postgres",
     openHour: 9,
     closeHour: 23,
     busyIntervals: [...manualIntervals, ...bookingIntervals],

@@ -1,6 +1,9 @@
 import type { MetadataRoute } from "next";
+import { getSiteOrigin } from "@/lib/site-url";
 
 export default function robots(): MetadataRoute.Robots {
+  const siteOrigin = getSiteOrigin();
+
   return {
     rules: [
       {
@@ -9,7 +12,7 @@ export default function robots(): MetadataRoute.Robots {
         disallow: ["/admin", "/offer/", "/event/", "/api/"],
       },
     ],
-    sitemap: "https://example.com/sitemap.xml",
-    host: "https://example.com",
+    sitemap: `${siteOrigin}/sitemap.xml`,
+    host: siteOrigin,
   };
 }

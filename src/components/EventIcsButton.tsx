@@ -52,7 +52,7 @@ export function EventIcsButton({
     const ics = [
       "BEGIN:VCALENDAR",
       "VERSION:2.0",
-      "PRODID:-//Shchepkina 8//example.com//RU",
+      "PRODID:-//Booking Platform//example.com//RU",
       "CALSCALE:GREGORIAN",
       "BEGIN:VEVENT",
       `UID:event-${slug}@example.com`,
@@ -70,7 +70,7 @@ export function EventIcsButton({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `event-${slug}-shchepkina8.ics`;
+    a.download = `event-${slug}-booking.ics`;
     document.body.appendChild(a);
     a.click();
     a.remove();

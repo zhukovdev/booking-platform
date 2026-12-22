@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import { HallSelectionProvider } from "@/components/HallSelectionContext";
 import { Header } from "@/components/Header";
 import { HeroSection } from "@/components/HeroSection";
@@ -7,8 +8,11 @@ import { AmenitiesSection } from "@/components/AmenitiesSection";
 import { ReviewsAndLocationSection } from "@/components/ReviewsAndLocationSection";
 import { Footer } from "@/components/Footer";
 import { isPrintPackEnabled } from "@/lib/db";
+import { buildHomeMetadata } from "@/lib/seo-metadata";
 
 export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = buildHomeMetadata();
 
 export default async function HomePage() {
   const enablePrintPack = await isPrintPackEnabled();

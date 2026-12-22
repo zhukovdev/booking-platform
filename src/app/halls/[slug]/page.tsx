@@ -12,6 +12,8 @@ import {
   getOnDemandAmenitiesForHall,
 } from "@/data/halls";
 import { formatRub } from "@/lib/pricing";
+import { buildHallMetadata } from "@/lib/seo-metadata";
+import { buildSiteUrl, getSiteOrigin } from "@/lib/site-url";
 import { HallGallery } from "@/components/HallGallery";
 import { HallSeatingTabs } from "@/components/HallSeatingTabs";
 import { Footer } from "@/components/Footer";
@@ -28,20 +30,7 @@ export async function generateMetadata({
   params,
 }: HallPageProps): Promise<Metadata> {
   const { slug } = await params;
-  const hall = HALLS.find((h) => h.id === slug);
-  if (!hall) {
-    return { title: "Зал не найден — Площадка" };
-  }
-
-  return {
-    title: `Конференц-зал «${hall.name}» (${hall.areaSqm} м², до ${hall.maxCapacity} мест) — Площадка`,
-    description: `Аренда конференц-зала «${hall.name}» площадью ${hall.areaSqm} м² на ${hall.floor} этаже исторического здания в центре города в 5 минутах от метро. До ${hall.maxCapacity} гостей, сеты по ${formatRub(hall.pricing.setPrice)}.`,
-    openGraph: {
-      title: `Конференц-зал «${hall.name}» — Площадка`,
-      description: `${hall.areaSqm} м² · до ${hall.maxCapacity} мест · метро (5 мин)`,
-      images: [{ url: hall.photos[0].src, width: 2000, height: 1500 }],
-    },
-  };
+  return buildHallMetadata(slug);
 }
 
 export default async function HallDetailPage({ params }: HallPageProps) {
@@ -53,6 +42,8 @@ export default async function HallDetailPage({ params }: HallPageProps) {
   }
 
   const otherHalls = HALLS.filter((h) => h.id !== hall.id);
+  const siteOrigin = getSiteOrigin();
+  const hallUrl = buildSiteUrl(`/halls/${hall.id}`);
 
   const hallJsonLd = {
     "@context": "https://schema.org",
@@ -61,8 +52,8 @@ export default async function HallDetailPage({ params }: HallPageProps) {
         "@type": "MeetingRoom",
         name: `Конференц-зал «${hall.name}» — Площадка`,
         description: hall.description,
-        url: `https://example.com/halls/${hall.id}`,
-        image: `https://example.com${hall.photos[0].src}`,
+        url: hallUrl,
+        image: `${siteOrigin}${hall.photos[0].src}`,
         floorSize: {
           "@type": "QuantitativeValue",
           value: hall.areaSqm,
@@ -83,13 +74,13 @@ export default async function HallDetailPage({ params }: HallPageProps) {
             "@type": "ListItem",
             position: 1,
             name: "Главная",
-            item: "https://example.com",
+            item: siteOrigin,
           },
           {
             "@type": "ListItem",
             position: 2,
             name: `Зал «${hall.name}»`,
-            item: `https://example.com/halls/${hall.id}`,
+            item: hallUrl,
           },
         ],
       },

@@ -13,21 +13,18 @@ export interface RateLimitResult {
 const MAX_TRACKED_KEYS_PER_BUCKET = 2000;
 const buckets = new Map<string, Map<string, number[]>>();
 
+/**
+ * Извлекает IP клиента строго из заголовка `x-real-ip`, который принудительно
+ * перезаписывается Nginx (`proxy_set_header X-Real-IP $remote_addr;`).
+ * Заголовки Vercel/Cloudflare и клиентский `x-forwarded-for` игнорируются
+ * для защиты от спуфинга и обхода rate-limit.
+ */
 export function getClientIp(request: Request): string {
-  const headerOrder = [
-    "x-vercel-forwarded-for",
-    "cf-connecting-ip",
-    "x-real-ip",
-    "x-forwarded-for",
-  ];
-
-  for (const header of headerOrder) {
-    const raw = request.headers.get(header);
-    if (!raw) continue;
+  const raw = request.headers.get("x-real-ip");
+  if (raw) {
     const first = raw.split(",")[0]?.trim();
     if (first) return first.slice(0, 64);
   }
-
   return "local";
 }
 

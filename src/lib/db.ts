@@ -1,6 +1,12 @@
-import { HallId, RENTAL_SETS, SeatingFormat } from "@/data/halls";
-import { getBookingGroupId, setIdsForTimeRange } from "@/lib/pricing";
-import { getSupabaseAdmin, isSupabaseConfigured } from "@/lib/supabase";
+import { QueryResultRow } from "pg";
+import { HallId, SeatingFormat } from "@/data/halls";
+import {
+  PgQueryable,
+  isDatabaseConfigured,
+  pgQuery,
+  withPgTransaction,
+} from "@/lib/pg";
+import { getBookingGroupId } from "@/lib/pricing";
 import {
   BookingRecord,
   BookingStatus,
@@ -22,75 +28,20 @@ export type {
   ProposalLogRecord,
   VipOfferRecord,
 };
-export { isSupabaseConfigured };
 
-function futureIsoDays(days: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() + days);
-  return d.toISOString().split("T")[0];
-}
-
-interface MemoryStore {
-  bookings: BookingRecord[];
-  blocks: ManualBlockRecord[];
-  settings: Record<string, string>;
-  proposals: ProposalLogRecord[];
-  guestEvents: Record<string, GuestEventRecord>;
-  vipOffers: Record<string, VipOfferRecord>;
-  nextBlockId: number;
-}
-
-declare global {
-  // eslint-disable-next-line no-var
-  var __bookingPlatformMem: MemoryStore | undefined;
-}
-
-function getMem(): MemoryStore {
-  if (!globalThis.__bookingPlatformMem) {
-    const now = new Date().toISOString();
-    globalThis.__bookingPlatformMem = {
-      bookings: [],
-      blocks: [],
-      settings: {
-        enable_print_pack: "true",
-      },
-      proposals: [],
-      guestEvents: {
-        demo: {
-          slug: "demo",
-          bookingId: null,
-          title: "Стратегическая сессия совета директоров и партнёров",
-          hallId: "alpha",
-          eventDate: futureIsoDays(7),
-          startTime: "09:00",
-          endTime: "19:00",
-          organizerNote:
-            "Сбор участников с 09:00 на 2 этаже исторического здания на ул. Примерная, 8.",
-          createdAt: now,
-        },
-      },
-      vipOffers: {
-        demo: {
-          slug: "demo",
-          clientName: "ГК «Развитие» — Алексей Морозов",
-          hallId: "beta",
-          durationLabel:
-            "Зал «Бета» (60 м², до 50 гостей) · Полный день: 3 сета (09:00–23:00)",
-          customPriceRub: 27000,
-          comment:
-            "Индивидуальные условия при аренде от 3 сетов: подключение к Wi-Fi, проектор с экраном на все сеты, финальный клининг и парковка во дворе для спикера уже включены в фиксированную стоимость.",
-          validUntil: futureIsoDays(5),
-          status: "sent",
-          clientContact: null,
-          acceptedAt: null,
-          createdAt: now,
-        },
-      },
-      nextBlockId: 1,
-    };
-  }
-  return globalThis.__bookingPlatformMem;
-}
+const VALID_HALL_IDS: readonly HallId[] = ["alpha", "beta", "maly"];
+const VALID_STATUSES: readonly BookingStatus[] = [
+  "pending",
+  "confirmed",
+  "cancelled",
+];
+const VALID_SEATING: readonly SeatingFormat[] = [
+  "theater",
+  "negotiations",
+  "buffet",
+  "groups",
+];
+const FORBIDDEN_SECRET_SETTING_KEYS = new Set(["telegram_bot_token"]);
 
 export class DatabaseOperationError extends Error {
   readonly scope: string;
@@ -109,20 +60,149 @@ export class DatabaseOperationError extends Error {
 }
 
 function logDbError(scope: string, error: unknown): void {
-  const msg =
+  const message =
     error instanceof Error
       ? error.message
       : typeof error === "object" && error !== null && "message" in error
         ? String((error as { message: unknown }).message)
         : String(error);
-  console.error(`[SupabaseError:${scope}]`, msg);
+  console.error(
+    JSON.stringify({
+      scope: "postgres",
+      operation: scope,
+      message,
+    })
+  );
 }
 
-function parseJsonArray(val: unknown): string[] {
+function sanitizeId(id: string): string {
+  return id.replace(/[^a-zA-Z0-9_-]/g, "");
+}
+
+// ============================================================================
+// Strictly Typed PostgreSQL Row Contracts & Mappers
+// ============================================================================
+
+export interface BookingRow extends QueryResultRow {
+  id: string;
+  group_id: string | null;
+  source: string;
+  hall_id: string;
+  date: string;
+  start_time: string;
+  hours: number | string;
+  guests: number | string | null;
+  seating: string;
+  addons_json: unknown;
+  print_items_json: unknown;
+  payer_type: string;
+  inn: string | null;
+  company_name: string | null;
+  customer_name: string;
+  customer_phone: string;
+  contact_method: string;
+  total_rub: number | string;
+  status: string;
+  event_slug: string | null;
+  google_event_id: string | null;
+  confirmed_at: Date | string | null;
+  confirmed_by: string | null;
+  cancelled_at: Date | string | null;
+  cancelled_by: string | null;
+  created_at: Date | string;
+}
+
+export interface ManualBlockRow extends QueryResultRow {
+  id: string | number;
+  hall_id: string;
+  date: string;
+  start_hour: number | string;
+  end_hour: number | string;
+  note: string | null;
+  created_at: Date | string;
+}
+
+export interface SettingRow extends QueryResultRow {
+  key: string;
+  value: string;
+  updated_at: Date | string;
+}
+
+export interface GuestEventRow extends QueryResultRow {
+  slug: string;
+  booking_id: string | null;
+  title: string;
+  hall_id: string;
+  event_date: string;
+  start_time: string;
+  end_time: string;
+  organizer_note: string | null;
+  created_at: Date | string;
+}
+
+export interface VipOfferRow extends QueryResultRow {
+  slug: string;
+  client_name: string;
+  hall_id: string;
+  duration_label: string;
+  custom_price_rub: number | string;
+  comment: string | null;
+  valid_until: string;
+  status: string;
+  client_contact: string | null;
+  accepted_at: Date | string | null;
+  created_at: Date | string;
+}
+
+export interface GroupRpcPayload {
+  ok?: boolean;
+  code?: string;
+  group_id?: string | null;
+  conflict_kind?: string | null;
+  conflict_group_id?: string | null;
+  hall_id?: string | null;
+  date?: string | null;
+  set_id?: string | null;
+  was_confirmed?: boolean;
+  google_event_ids?: unknown;
+}
+
+interface GroupRpcRow extends QueryResultRow {
+  payload: GroupRpcPayload | null;
+}
+
+export function toSafeInt(val: number | string, field: string): number {
+  const num = typeof val === "number" ? val : Number(val);
+  if (!Number.isSafeInteger(num)) {
+    throw new DatabaseOperationError(
+      "rowMapper",
+      `Invalid integer in column "${field}"`
+    );
+  }
+  return num;
+}
+
+export function toIsoTimestamp(val: Date | string): string {
+  if (val instanceof Date) {
+    return val.toISOString();
+  }
+  const parsed = Date.parse(val);
+  if (!Number.isNaN(parsed)) {
+    return new Date(parsed).toISOString();
+  }
+  return String(val);
+}
+
+function toNullableIsoTimestamp(val: Date | string | null | undefined): string | null {
+  if (val === null || val === undefined) return null;
+  return toIsoTimestamp(val);
+}
+
+export function parseJsonStringArray(val: unknown): string[] {
   if (Array.isArray(val)) return val.map(String);
   if (typeof val === "string") {
     try {
-      const parsed = JSON.parse(val);
+      const parsed: unknown = JSON.parse(val);
       return Array.isArray(parsed) ? parsed.map(String) : [];
     } catch {
       return [];
@@ -131,105 +211,111 @@ function parseJsonArray(val: unknown): string[] {
   return [];
 }
 
-function mapBookingRow(row: Record<string, unknown>): BookingRecord {
+function parseHallId(raw: string): HallId {
+  if ((VALID_HALL_IDS as readonly string[]).includes(raw)) {
+    return raw as HallId;
+  }
+  throw new DatabaseOperationError("rowMapper", `Invalid hall_id "${raw}"`);
+}
+
+function parseBookingStatus(raw: string): BookingStatus {
+  if ((VALID_STATUSES as readonly string[]).includes(raw)) {
+    return raw as BookingStatus;
+  }
+  throw new DatabaseOperationError("rowMapper", `Invalid booking status "${raw}"`);
+}
+
+function parseSeatingFormat(raw: string): SeatingFormat {
+  if ((VALID_SEATING as readonly string[]).includes(raw)) {
+    return raw as SeatingFormat;
+  }
+  if (raw === "classroom") return "groups";
+  if (raw === "free") return "buffet";
+  return "negotiations";
+}
+
+function parsePayerType(raw: string): "individual" | "company" {
+  return raw === "company" ? "company" : "individual";
+}
+
+function parseContactMethod(raw: string): "telegram" | "whatsapp" | "call" {
+  if (raw === "whatsapp" || raw === "call") return raw;
+  return "telegram";
+}
+
+export function mapBookingRow(row: BookingRow): BookingRecord {
   return {
     id: String(row.id),
-    hallId: row.hall_id as HallId,
+    groupId: row.group_id ? String(row.group_id) : null,
+    source: row.source === "manual" ? "manual" : "site",
+    hallId: parseHallId(String(row.hall_id)),
     date: String(row.date),
     startTime: String(row.start_time),
-    hours: Number(row.hours),
-    guests: Number(row.guests ?? 18),
-    seating: row.seating as SeatingFormat,
-    addons: parseJsonArray(row.addons_json),
-    printItems: parseJsonArray(row.print_items_json),
-    payerType: row.payer_type as "individual" | "company",
+    hours: toSafeInt(row.hours, "bookings.hours"),
+    guests:
+      row.guests === null || row.guests === undefined
+        ? 18
+        : toSafeInt(row.guests, "bookings.guests"),
+    seating: parseSeatingFormat(String(row.seating)),
+    addons: parseJsonStringArray(row.addons_json),
+    printItems: parseJsonStringArray(row.print_items_json),
+    payerType: parsePayerType(String(row.payer_type)),
     inn: row.inn ? String(row.inn) : null,
     companyName: row.company_name ? String(row.company_name) : null,
     customerName: String(row.customer_name),
     customerPhone: String(row.customer_phone),
-    contactMethod: row.contact_method as "telegram" | "whatsapp" | "call",
-    totalRub: Number(row.total_rub),
-    status: row.status as BookingStatus,
+    contactMethod: parseContactMethod(String(row.contact_method)),
+    totalRub: toSafeInt(row.total_rub, "bookings.total_rub"),
+    status: parseBookingStatus(String(row.status)),
     eventSlug: row.event_slug ? String(row.event_slug) : null,
-    createdAt: String(row.created_at),
-    groupId: row.group_id ? String(row.group_id) : null,
     googleEventId: row.google_event_id ? String(row.google_event_id) : null,
-    source: row.source === "manual" ? "manual" : "site",
-    confirmedAt: row.confirmed_at ? String(row.confirmed_at) : null,
+    confirmedAt: toNullableIsoTimestamp(row.confirmed_at),
     confirmedBy: row.confirmed_by ? String(row.confirmed_by) : null,
-    cancelledAt: row.cancelled_at ? String(row.cancelled_at) : null,
+    cancelledAt: toNullableIsoTimestamp(row.cancelled_at),
     cancelledBy: row.cancelled_by ? String(row.cancelled_by) : null,
+    createdAt: toIsoTimestamp(row.created_at),
   };
 }
 
-/** Postgres/PostgREST: колонка или функция ещё не созданы (миграция не применена) */
-function isMissingSchemaError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const code = String((error as { code?: unknown }).code ?? "");
-  return (
-    code === "PGRST204" ||
-    code === "PGRST202" ||
-    code === "42703" ||
-    code === "42883"
-  );
-}
-
-function bookingToRow(record: BookingRecord, withExtended: boolean) {
-  const base: Record<string, unknown> = {
-    id: record.id,
-    hall_id: record.hallId,
-    date: record.date,
-    start_time: record.startTime,
-    hours: record.hours,
-    guests: record.guests,
-    seating: record.seating,
-    addons_json: record.addons,
-    print_items_json: record.printItems,
-    payer_type: record.payerType,
-    inn: record.inn,
-    company_name: record.companyName,
-    customer_name: record.customerName,
-    customer_phone: record.customerPhone,
-    contact_method: record.contactMethod,
-    total_rub: record.totalRub,
-    status: record.status,
-    event_slug: record.eventSlug,
-    created_at: record.createdAt,
+export function mapManualBlockRow(row: ManualBlockRow): ManualBlockRecord {
+  return {
+    id: toSafeInt(row.id, "manual_blocks.id"),
+    hallId: parseHallId(String(row.hall_id)),
+    date: String(row.date),
+    startHour: toSafeInt(row.start_hour, "manual_blocks.start_hour"),
+    endHour: toSafeInt(row.end_hour, "manual_blocks.end_hour"),
+    note: String(row.note ?? ""),
+    createdAt: toIsoTimestamp(row.created_at),
   };
-  if (withExtended) {
-    base.group_id = getBookingGroupId(record);
-    base.source = record.source ?? "site";
-  }
-  return base;
 }
 
-function mapGuestEventRow(row: Record<string, unknown>): GuestEventRecord {
+export function mapGuestEventRow(row: GuestEventRow): GuestEventRecord {
   return {
     slug: String(row.slug),
     bookingId: row.booking_id ? String(row.booking_id) : null,
     title: String(row.title),
-    hallId: row.hall_id as HallId,
+    hallId: parseHallId(String(row.hall_id)),
     eventDate: String(row.event_date),
     startTime: String(row.start_time),
     endTime: String(row.end_time),
     organizerNote: row.organizer_note ? String(row.organizer_note) : null,
-    createdAt: String(row.created_at),
+    createdAt: toIsoTimestamp(row.created_at),
   };
 }
 
-function mapVipOfferRow(row: Record<string, unknown>): VipOfferRecord {
+export function mapVipOfferRow(row: VipOfferRow): VipOfferRecord {
   return {
     slug: String(row.slug),
     clientName: String(row.client_name),
-    hallId: row.hall_id as HallId,
+    hallId: parseHallId(String(row.hall_id)),
     durationLabel: String(row.duration_label),
-    customPriceRub: Number(row.custom_price_rub),
+    customPriceRub: toSafeInt(row.custom_price_rub, "vip_offers.custom_price_rub"),
     comment: row.comment ? String(row.comment) : null,
     validUntil: String(row.valid_until),
     status: row.status === "accepted" ? "accepted" : "sent",
     clientContact: row.client_contact ? String(row.client_contact) : null,
-    acceptedAt: row.accepted_at ? String(row.accepted_at) : null,
-    createdAt: String(row.created_at),
+    acceptedAt: toNullableIsoTimestamp(row.accepted_at),
+    createdAt: toIsoTimestamp(row.created_at),
   };
 }
 
@@ -237,29 +323,19 @@ function mapVipOfferRow(row: Record<string, unknown>): VipOfferRecord {
 // Health check helper
 // ============================================================================
 
-export async function checkSupabaseHealth(): Promise<{
+export async function checkDatabaseHealth(): Promise<{
   configured: boolean;
   connected: boolean;
-  error: string | null;
 }> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return { configured: false, connected: false, error: "SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not set" };
+  if (!isDatabaseConfigured()) {
+    return { configured: false, connected: false };
   }
   try {
-    const { error } = await sb.from("settings").select("key").limit(1);
-    if (error) {
-      logDbError("healthCheck", error);
-      return { configured: true, connected: false, error: error.message };
-    }
-    return { configured: true, connected: true, error: null };
+    await pgQuery<{ ok: number }>("SELECT 1 AS ok");
+    return { configured: true, connected: true };
   } catch (err) {
     logDbError("healthCheck", err);
-    return {
-      configured: true,
-      connected: false,
-      error: err instanceof Error ? err.message : "Network error",
-    };
+    return { configured: true, connected: false };
   }
 }
 
@@ -267,88 +343,142 @@ export async function checkSupabaseHealth(): Promise<{
 // 1. Заявки (bookings)
 // ============================================================================
 
+const INSERT_BOOKING_SQL = `
+  INSERT INTO bookings (
+    id,
+    group_id,
+    source,
+    hall_id,
+    date,
+    start_time,
+    hours,
+    guests,
+    seating,
+    addons_json,
+    print_items_json,
+    payer_type,
+    inn,
+    company_name,
+    customer_name,
+    customer_phone,
+    contact_method,
+    total_rub,
+    status,
+    event_slug,
+    created_at
+  )
+  VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9,
+    $10::jsonb, $11::jsonb,
+    $12, $13, $14, $15, $16, $17, $18, $19, $20, $21::timestamptz
+  )
+  RETURNING *
+`;
+
+function bookingInsertParams(record: BookingRecord): unknown[] {
+  return [
+    record.id,
+    getBookingGroupId(record),
+    record.source === "manual" ? "manual" : "site",
+    record.hallId,
+    record.date,
+    record.startTime,
+    record.hours,
+    record.guests,
+    record.seating,
+    JSON.stringify(record.addons),
+    JSON.stringify(record.printItems),
+    record.payerType,
+    record.inn,
+    record.companyName,
+    record.customerName,
+    record.customerPhone,
+    record.contactMethod,
+    record.totalRub,
+    record.status,
+    record.eventSlug,
+    record.createdAt,
+  ];
+}
+
+async function insertBookingWithExecutor(
+  executor: PgQueryable,
+  record: BookingRecord
+): Promise<BookingRecord> {
+  const res = await executor.query<BookingRow>(
+    INSERT_BOOKING_SQL,
+    bookingInsertParams(record)
+  );
+  const row = res.rows[0];
+  if (!row) {
+    throw new DatabaseOperationError("insertBooking", "No row returned");
+  }
+  return mapBookingRow(row);
+}
+
 export async function createBooking(
   record: BookingRecord
 ): Promise<BookingRecord> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    getMem().bookings.unshift(record);
-    return record;
-  }
-
   try {
-    let { data, error } = await sb
-      .from("bookings")
-      .insert(bookingToRow(record, true))
-      .select("*")
-      .single();
-
-    // До применения миграции колонок group_id/source ещё нет — пишем без них
-    if (error && isMissingSchemaError(error)) {
-      ({ data, error } = await sb
-        .from("bookings")
-        .insert(bookingToRow(record, false))
-        .select("*")
-        .single());
-    }
-
-    if (error || !data) {
-      logDbError("createBooking", error);
-      throw new DatabaseOperationError("createBooking", error);
-    }
-    return mapBookingRow(data);
+    return await insertBookingWithExecutor({ query: pgQuery }, record);
   } catch (err) {
-    if (err instanceof DatabaseOperationError) {
-      throw err;
-    }
     logDbError("createBooking", err);
+    if (err instanceof DatabaseOperationError) throw err;
     throw new DatabaseOperationError("createBooking", err);
   }
 }
 
-export async function getBookingById(id: string): Promise<BookingRecord | null> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return getMem().bookings.find((b) => b.id === id) ?? null;
-  }
-
+/**
+ * Atomically inserts all pool rows of a booking inside a single PostgreSQL transaction.
+ */
+export async function createBookingsGroup(
+  records: BookingRecord[]
+): Promise<BookingRecord[]> {
+  if (records.length === 0) return [];
   try {
-    const { data, error } = await sb
-      .from("bookings")
-      .select("*")
-      .eq("id", id)
-      .maybeSingle();
-    if (error) {
-      logDbError("getBookingById", error);
-      return null;
-    }
-    return data ? mapBookingRow(data) : null;
+    return await withPgTransaction(async (tx) => {
+      const inserted: BookingRecord[] = [];
+      for (const rec of records) {
+        inserted.push(await insertBookingWithExecutor(tx, rec));
+      }
+      return inserted;
+    });
+  } catch (err) {
+    logDbError("createBookingsGroup", err);
+    if (err instanceof DatabaseOperationError) throw err;
+    throw new DatabaseOperationError("createBookingsGroup", err);
+  }
+}
+
+export async function insertBookingStrict(
+  record: BookingRecord
+): Promise<BookingRecord> {
+  return createBooking(record);
+}
+
+export async function getBookingById(id: string): Promise<BookingRecord | null> {
+  try {
+    const res = await pgQuery<BookingRow>(
+      "SELECT * FROM bookings WHERE id = $1 LIMIT 1",
+      [id]
+    );
+    return res.rows[0] ? mapBookingRow(res.rows[0]) : null;
   } catch (err) {
     logDbError("getBookingById", err);
-    return null;
+    throw new DatabaseOperationError("getBookingById", err);
   }
 }
 
 export async function listBookings(limit = 100): Promise<BookingRecord[]> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return getMem().bookings.slice(0, limit);
-  }
-
   try {
-    const { data, error } = await sb
-      .from("bookings")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .limit(limit);
-    if (error) {
-      logDbError("listBookings", error);
-      return [];
-    }
-    return (data ?? []).map(mapBookingRow);
+    const res = await pgQuery<BookingRow>(
+      "SELECT * FROM bookings ORDER BY created_at DESC LIMIT $1",
+      [limit]
+    );
+    return res.rows.map(mapBookingRow);
   } catch (err) {
     logDbError("listBookings", err);
-    return [];
+    throw new DatabaseOperationError("listBookings", err);
   }
 }
 
@@ -356,28 +486,17 @@ export async function listActiveBookingsForHallDate(
   hallId: HallId,
   date: string
 ): Promise<BookingRecord[]> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return getMem().bookings.filter(
-      (b) => b.hallId === hallId && b.date === date && b.status !== "cancelled"
-    );
-  }
-
   try {
-    const { data, error } = await sb
-      .from("bookings")
-      .select("*")
-      .eq("hall_id", hallId)
-      .eq("date", date)
-      .neq("status", "cancelled");
-    if (error) {
-      logDbError("listActiveBookingsForHallDate", error);
-      return [];
-    }
-    return (data ?? []).map(mapBookingRow);
+    const res = await pgQuery<BookingRow>(
+      `SELECT * FROM bookings
+       WHERE hall_id = $1 AND date = $2 AND status <> 'cancelled'
+       ORDER BY start_time ASC`,
+      [hallId, date]
+    );
+    return res.rows.map(mapBookingRow);
   } catch (err) {
     logDbError("listActiveBookingsForHallDate", err);
-    return [];
+    throw new DatabaseOperationError("listActiveBookingsForHallDate", err);
   }
 }
 
@@ -385,80 +504,43 @@ export async function updateBookingStatus(
   id: string,
   status: BookingStatus
 ): Promise<BookingRecord | null> {
-  const safeId = id.replace(/[^a-zA-Z0-9_-]/g, "");
+  const safeId = sanitizeId(id);
   if (!safeId) return null;
 
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    let primary: BookingRecord | null = null;
-    for (const item of getMem().bookings) {
-      if (item.id === safeId || item.id.startsWith(`${safeId}-`)) {
-        item.status = status;
-        if (!primary) primary = item;
-      }
-    }
-    return primary;
-  }
-
   try {
-    const { data, error } = await sb
-      .from("bookings")
-      .update({ status })
-      .or(`id.eq.${safeId},id.like.${safeId}-%`)
-      .select("*");
-    if (error) {
-      logDbError("updateBookingStatus", error);
-      return null;
-    }
-    const rows = data ?? [];
-    return rows.length > 0 ? mapBookingRow(rows[0]) : null;
+    const res = await pgQuery<BookingRow>(
+      `UPDATE bookings
+       SET status = $2
+       WHERE id = $1 OR group_id = $1 OR id LIKE $3
+       RETURNING *`,
+      [safeId, status, `${safeId}-%`]
+    );
+    return res.rows[0] ? mapBookingRow(res.rows[0]) : null;
   } catch (err) {
     logDbError("updateBookingStatus", err);
-    return null;
+    throw new DatabaseOperationError("updateBookingStatus", err);
   }
-}
-
-/**
- * Строгая запись брони (для ручного закрытия слота в /admin):
- * без тихого отката в память — при ошибке Supabase бросает исключение.
- */
-export async function insertBookingStrict(
-  record: BookingRecord
-): Promise<BookingRecord> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    getMem().bookings.unshift(record);
-    return record;
-  }
-  const { data, error } = await sb
-    .from("bookings")
-    .insert(bookingToRow(record, true))
-    .select("*")
-    .single();
-  if (error || !data) {
-    logDbError("insertBookingStrict", error);
-    if (isMissingSchemaError(error)) {
-      throw new Error(
-        "В Supabase не применена миграция supabase/migrations/20261207_calendar_sync_slot_locks.sql"
-      );
-    }
-    throw new Error(error?.message || "Не удалось сохранить бронь");
-  }
-  return mapBookingRow(data);
 }
 
 export async function deleteBookingById(id: string): Promise<void> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    const mem = getMem();
-    mem.bookings = mem.bookings.filter((b) => b.id !== id);
-    return;
-  }
   try {
-    const { error } = await sb.from("bookings").delete().eq("id", id);
-    if (error) logDbError("deleteBookingById", error);
+    await pgQuery("DELETE FROM bookings WHERE id = $1", [id]);
   } catch (err) {
     logDbError("deleteBookingById", err);
+    throw new DatabaseOperationError("deleteBookingById", err);
+  }
+}
+
+export async function deleteBookingsByGroup(groupId: string): Promise<void> {
+  const clean = sanitizeId(groupId);
+  if (!clean) return;
+  try {
+    await pgQuery("DELETE FROM bookings WHERE group_id = $1 OR id = $1", [
+      clean,
+    ]);
+  } catch (err) {
+    logDbError("deleteBookingsByGroup", err);
+    throw new DatabaseOperationError("deleteBookingsByGroup", err);
   }
 }
 
@@ -466,180 +548,90 @@ export async function deleteBookingById(id: string): Promise<void> {
 // 1a. Заявка целиком (группа блоков сетов): атомарное подтверждение / отмена
 // ============================================================================
 
-function sanitizeId(id: string): string {
-  return id.replace(/[^a-zA-Z0-9_-]/g, "");
-}
-
-function memGroupRows(idOrGroupId: string): BookingRecord[] {
-  const mem = getMem();
-  const match = mem.bookings.find(
-    (b) => b.id === idOrGroupId || getBookingGroupId(b) === idOrGroupId
-  );
-  const resolved = match ? getBookingGroupId(match) : idOrGroupId;
-  return mem.bookings.filter(
-    (b) => b.id === resolved || getBookingGroupId(b) === resolved
-  );
-}
-
 export async function listBookingsByGroup(
   groupId: string
 ): Promise<BookingRecord[]> {
   const g = sanitizeId(groupId);
   if (!g) return [];
-  const sb = getSupabaseAdmin();
-  if (!sb) return memGroupRows(g);
+  const baseKey = g.replace(/^([^-]+-[^-]+)-\d+$/, "$1");
 
   try {
-    // Снимаем только суффикс пула (-1, -2) у многопульных ID (SH8-693697-1 -> SH8-693697),
-    // не трогая основной ID вида SH8-693697!
-    const baseKey = g.replace(/^([^-]+-[^-]+)-\d+$/, "$1");
-    let { data, error } = await sb
-      .from("bookings")
-      .select("*")
-      .or(`group_id.eq.${g},id.eq.${g},group_id.eq.${baseKey},id.eq.${baseKey}`)
-      .order("date", { ascending: true })
-      .order("start_time", { ascending: true });
-    if (error && isMissingSchemaError(error)) {
-      ({ data, error } = await sb
-        .from("bookings")
-        .select("*")
-        .or(`id.eq.${baseKey},id.like.${baseKey}-%`)
-        .order("date", { ascending: true })
-        .order("start_time", { ascending: true }));
-    }
-    if (error) {
-      logDbError("listBookingsByGroup", error);
-      return [];
-    }
-    return (data ?? []).map(mapBookingRow);
+    const res = await pgQuery<BookingRow>(
+      `SELECT * FROM bookings
+       WHERE group_id = $1 OR id = $1 OR group_id = $2 OR id = $2
+       ORDER BY date ASC, start_time ASC`,
+      [g, baseKey]
+    );
+    return res.rows.map(mapBookingRow);
   } catch (err) {
     logDbError("listBookingsByGroup", err);
-    return [];
+    throw new DatabaseOperationError("listBookingsByGroup", err);
   }
 }
 
-/** Все активные (pending + confirmed) брони на дату по всем залам */
 export async function listActiveBookingsForDate(
   date: string
 ): Promise<BookingRecord[]> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return getMem().bookings.filter(
-      (b) => b.date === date && b.status !== "cancelled"
-    );
-  }
   try {
-    const { data, error } = await sb
-      .from("bookings")
-      .select("*")
-      .eq("date", date)
-      .neq("status", "cancelled");
-    if (error) {
-      logDbError("listActiveBookingsForDate", error);
-      return [];
-    }
-    return (data ?? []).map(mapBookingRow);
+    const res = await pgQuery<BookingRow>(
+      `SELECT * FROM bookings
+       WHERE date = $1 AND status <> 'cancelled'
+       ORDER BY hall_id ASC, start_time ASC`,
+      [date]
+    );
+    return res.rows.map(mapBookingRow);
   } catch (err) {
     logDbError("listActiveBookingsForDate", err);
-    return [];
+    throw new DatabaseOperationError("listActiveBookingsForDate", err);
   }
 }
 
-/** Ближайшие подтверждённые брони начиная с даты (YYYY-MM-DD) */
 export async function listUpcomingConfirmedBookings(
   fromDate: string,
   limit = 60
 ): Promise<BookingRecord[]> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return getMem()
-      .bookings.filter((b) => b.status === "confirmed" && b.date >= fromDate)
-      .sort(
-        (a, b) =>
-          a.date.localeCompare(b.date) || a.startTime.localeCompare(b.startTime)
-      )
-      .slice(0, limit);
-  }
   try {
-    const { data, error } = await sb
-      .from("bookings")
-      .select("*")
-      .eq("status", "confirmed")
-      .gte("date", fromDate)
-      .order("date", { ascending: true })
-      .order("start_time", { ascending: true })
-      .limit(limit);
-    if (error) {
-      logDbError("listUpcomingConfirmedBookings", error);
-      return [];
-    }
-    return (data ?? []).map(mapBookingRow);
+    const res = await pgQuery<BookingRow>(
+      `SELECT * FROM bookings
+       WHERE status = 'confirmed' AND date >= $1
+       ORDER BY date ASC, start_time ASC
+       LIMIT $2`,
+      [fromDate, limit]
+    );
+    return res.rows.map(mapBookingRow);
   } catch (err) {
     logDbError("listUpcomingConfirmedBookings", err);
-    return [];
+    throw new DatabaseOperationError("listUpcomingConfirmedBookings", err);
   }
 }
 
-/** Ожидающие решения (pending) заявки для команды /pending в Telegram */
 export async function listPendingBookings(limit = 40): Promise<BookingRecord[]> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return getMem()
-      .bookings.filter((b) => b.status === "pending")
-      .sort(
-        (a, b) =>
-          a.date.localeCompare(b.date) || a.startTime.localeCompare(b.startTime)
-      )
-      .slice(0, limit);
-  }
   try {
-    const { data, error } = await sb
-      .from("bookings")
-      .select("*")
-      .eq("status", "pending")
-      .order("date", { ascending: true })
-      .order("start_time", { ascending: true })
-      .limit(limit);
-    if (error) {
-      logDbError("listPendingBookings", error);
-      return [];
-    }
-    return (data ?? []).map(mapBookingRow);
+    const res = await pgQuery<BookingRow>(
+      `SELECT * FROM bookings
+       WHERE status = 'pending'
+       ORDER BY date ASC, start_time ASC
+       LIMIT $1`,
+      [limit]
+    );
+    return res.rows.map(mapBookingRow);
   } catch (err) {
     logDbError("listPendingBookings", err);
-    return [];
+    throw new DatabaseOperationError("listPendingBookings", err);
   }
 }
 
-/**
- * Записывает / очищает google_event_id строки брони.
- * onlyIfEmpty=true — не перезаписывает уже сохранённый ID (защита от дублей).
- */
 export async function setBookingGoogleEventId(
   rowId: string,
   eventId: string | null,
   options?: { onlyIfEmpty?: boolean }
 ): Promise<boolean> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    const row = getMem().bookings.find((b) => b.id === rowId);
-    if (!row) return false;
-    if (options?.onlyIfEmpty && row.googleEventId) return false;
-    row.googleEventId = eventId;
-    return true;
-  }
   try {
-    let query = sb
-      .from("bookings")
-      .update({ google_event_id: eventId })
-      .eq("id", rowId);
-    if (options?.onlyIfEmpty) query = query.is("google_event_id", null);
-    const { data, error } = await query.select("id");
-    if (error) {
-      logDbError("setBookingGoogleEventId", error);
-      return false;
-    }
-    return (data ?? []).length > 0;
+    const sql = options?.onlyIfEmpty
+      ? "UPDATE bookings SET google_event_id = $2 WHERE id = $1 AND google_event_id IS NULL RETURNING id"
+      : "UPDATE bookings SET google_event_id = $2 WHERE id = $1 RETURNING id";
+    const res = await pgQuery<{ id: string }>(sql, [rowId, eventId]);
+    return res.rows.length > 0;
   } catch (err) {
     logDbError("setBookingGoogleEventId", err);
     return false;
@@ -654,7 +646,6 @@ export type GroupDbCode =
   | "is_cancelled"
   | "conflict"
   | "not_found"
-  | "migration_missing"
   | "error";
 
 export interface GroupDbConflict {
@@ -675,117 +666,8 @@ export interface GroupDbResult {
   errorMessage?: string;
 }
 
-function memConfirmGroup(groupId: string, actor: string): GroupDbResult {
-  const mem = getMem();
-  const rows = memGroupRows(groupId);
-  if (rows.length === 0) return { ok: false, code: "not_found" };
-  const resolvedGroupId = getBookingGroupId(rows[0]);
-  if (rows.some((r) => r.status === "cancelled")) {
-    return { ok: false, code: "is_cancelled", groupId: resolvedGroupId };
-  }
-  const pending = rows.filter((r) => r.status === "pending");
-  if (pending.length === 0) {
-    return { ok: true, code: "already_confirmed", groupId: resolvedGroupId };
-  }
-
-  for (const row of pending) {
-    const wanted = setIdsForTimeRange(row.startTime, row.hours);
-    for (const other of mem.bookings) {
-      if (other.status !== "confirmed") continue;
-      if (getBookingGroupId(other) === resolvedGroupId || other.id === resolvedGroupId) {
-        continue;
-      }
-      if (other.hallId !== row.hallId || other.date !== row.date) continue;
-      const busy = setIdsForTimeRange(other.startTime, other.hours);
-      const hit = wanted.find((s) => busy.includes(s));
-      if (hit) {
-        return {
-          ok: false,
-          code: "conflict",
-          groupId: resolvedGroupId,
-          conflict: {
-            kind: "booking",
-            groupId: getBookingGroupId(other),
-            hallId: row.hallId,
-            date: row.date,
-            setId: hit,
-          },
-        };
-      }
-    }
-    for (const block of mem.blocks) {
-      if (block.hallId !== row.hallId || block.date !== row.date) continue;
-      const hit = RENTAL_SETS.find(
-        (s) =>
-          wanted.includes(s.id) &&
-          block.startHour < s.endHour &&
-          block.endHour > s.startHour
-      );
-      if (hit) {
-        return {
-          ok: false,
-          code: "conflict",
-          groupId: resolvedGroupId,
-          conflict: {
-            kind: "manual_block",
-            groupId: `блокировка #${block.id}`,
-            hallId: row.hallId,
-            date: row.date,
-            setId: hit.id,
-          },
-        };
-      }
-    }
-  }
-
-  const now = new Date().toISOString();
-  for (const row of pending) {
-    row.status = "confirmed";
-    row.confirmedAt = now;
-    row.confirmedBy = actor;
-    row.cancelledAt = null;
-    row.cancelledBy = null;
-  }
-  return { ok: true, code: "confirmed", groupId: resolvedGroupId };
-}
-
-function memCancelGroup(groupId: string, actor: string): GroupDbResult {
-  const rows = memGroupRows(groupId);
-  if (rows.length === 0) return { ok: false, code: "not_found" };
-  const resolvedGroupId = getBookingGroupId(rows[0]);
-  const active = rows.filter((r) => r.status !== "cancelled");
-  const googleEventIds = rows
-    .flatMap((r) => (r.googleEventId ?? "").split(","))
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  if (active.length === 0 && googleEventIds.length === 0) {
-    return {
-      ok: true,
-      code: "already_cancelled",
-      groupId: resolvedGroupId,
-      googleEventIds: [],
-    };
-  }
-  const wasConfirmed = active.some((r) => r.status === "confirmed");
-  const now = new Date().toISOString();
-  for (const row of rows) {
-    row.status = "cancelled";
-    row.googleEventId = null;
-    row.cancelledAt = row.cancelledAt ?? now;
-    row.cancelledBy = actor || row.cancelledBy;
-  }
-  return {
-    ok: true,
-    code: active.length === 0 ? "already_cancelled" : "cancelled",
-    groupId: resolvedGroupId,
-    wasConfirmed,
-    googleEventIds,
-  };
-}
-
-function mapRpcResult(raw: unknown): GroupDbResult {
-  const r = (raw ?? {}) as Record<string, unknown>;
+function mapRpcPayload(raw: GroupRpcPayload | null | undefined): GroupDbResult {
+  const r: GroupRpcPayload = raw ?? {};
   const rawCode = String(r.code ?? "error");
   const conflict: GroupDbConflict | undefined =
     rawCode === "conflict"
@@ -802,15 +684,31 @@ function mapRpcResult(raw: unknown): GroupDbResult {
           setId: r.set_id ? String(r.set_id) : undefined,
         }
       : undefined;
+
   const rawEventIds = Array.isArray(r.google_event_ids)
     ? r.google_event_ids
         .flatMap((v) => String(v ?? "").split(","))
         .map((s) => s.trim())
         .filter(Boolean)
     : [];
+
+  const validCodes: readonly GroupDbCode[] = [
+    "confirmed",
+    "already_confirmed",
+    "cancelled",
+    "already_cancelled",
+    "is_cancelled",
+    "conflict",
+    "not_found",
+    "error",
+  ];
+  const code: GroupDbCode = (validCodes as readonly string[]).includes(rawCode)
+    ? (rawCode as GroupDbCode)
+    : "error";
+
   return {
     ok: Boolean(r.ok),
-    code: (rawCode as GroupDbCode) ?? "error",
+    code,
     groupId: r.group_id ? String(r.group_id) : undefined,
     conflict,
     wasConfirmed: Boolean(r.was_confirmed),
@@ -818,35 +716,21 @@ function mapRpcResult(raw: unknown): GroupDbResult {
   };
 }
 
-/**
- * Атомарно подтверждает ВСЕ сеты заявки (или ни одного).
- * В Supabase работает через SQL-функцию confirm_booking_group: проверка конфликтов,
- * блокировка строк и частичный уникальный индекс booking_slots.
- */
 export async function confirmBookingGroupInDb(
   groupId: string,
   actor: string
 ): Promise<GroupDbResult> {
   const g = sanitizeId(groupId);
   if (!g) return { ok: false, code: "not_found" };
-  const sb = getSupabaseAdmin();
-  if (!sb) return memConfirmGroup(g, actor);
 
   try {
-    const { data, error } = await sb.rpc("confirm_booking_group", {
-      p_group_id: g,
-      p_actor: actor,
-    });
-    if (error) {
-      logDbError("confirmBookingGroupInDb", error);
-      if (isMissingSchemaError(error)) {
-        return { ok: false, code: "migration_missing" };
-      }
-      return { ok: false, code: "error", errorMessage: error.message };
-    }
-    const result = mapRpcResult(data);
+    const res = await pgQuery<GroupRpcRow>(
+      "SELECT confirm_booking_group($1, $2) AS payload",
+      [g, actor]
+    );
+    const result = mapRpcPayload(res.rows[0]?.payload);
     if (result.code === "cancelled") {
-      return { ok: false, code: "is_cancelled" };
+      return { ok: false, code: "is_cancelled", groupId: result.groupId };
     }
     return result;
   } catch (err) {
@@ -854,40 +738,30 @@ export async function confirmBookingGroupInDb(
     return {
       ok: false,
       code: "error",
-      errorMessage: err instanceof Error ? err.message : String(err),
+      errorMessage: "Ошибка базы данных при подтверждении заявки.",
     };
   }
 }
 
-/** Атомарно отменяет все строки заявки (слоты сразу освобождаются триггером). */
 export async function cancelBookingGroupInDb(
   groupId: string,
   actor: string
 ): Promise<GroupDbResult> {
   const g = sanitizeId(groupId);
   if (!g) return { ok: false, code: "not_found" };
-  const sb = getSupabaseAdmin();
-  if (!sb) return memCancelGroup(g, actor);
 
   try {
-    const { data, error } = await sb.rpc("cancel_booking_group", {
-      p_group_id: g,
-      p_actor: actor,
-    });
-    if (error) {
-      logDbError("cancelBookingGroupInDb", error);
-      if (isMissingSchemaError(error)) {
-        return { ok: false, code: "migration_missing" };
-      }
-      return { ok: false, code: "error", errorMessage: error.message };
-    }
-    return mapRpcResult(data);
+    const res = await pgQuery<GroupRpcRow>(
+      "SELECT cancel_booking_group($1, $2) AS payload",
+      [g, actor]
+    );
+    return mapRpcPayload(res.rows[0]?.payload);
   } catch (err) {
     logDbError("cancelBookingGroupInDb", err);
     return {
       ok: false,
       code: "error",
-      errorMessage: err instanceof Error ? err.message : String(err),
+      errorMessage: "Ошибка базы данных при отмене заявки.",
     };
   }
 }
@@ -896,6 +770,20 @@ export async function cancelBookingGroupInDb(
 // 2. Ручные блокировки слотов (manual_blocks)
 // ============================================================================
 
+export class ManualBlockConflictError extends Error {
+  readonly bookingId: string;
+  readonly setId: string;
+
+  constructor(bookingId: string, setId: string) {
+    super(
+      `Интервал пересекается с уже подтверждённой бронью ${bookingId} (сет ${setId}).`
+    );
+    this.name = "ManualBlockConflictError";
+    this.bookingId = bookingId;
+    this.setId = setId;
+  }
+}
+
 export async function createManualBlock(input: {
   hallId: HallId;
   date: string;
@@ -903,86 +791,60 @@ export async function createManualBlock(input: {
   endHour: number;
   note: string;
 }): Promise<ManualBlockRecord> {
-  const sb = getSupabaseAdmin();
-  const createdAt = new Date().toISOString();
+  try {
+    return await withPgTransaction(async (tx) => {
+      const conflictRes = await tx.query<{ booking_id: string; set_id: string }>(
+        `SELECT s.booking_id, s.set_id
+         FROM booking_slots s
+         WHERE s.hall_id = $1
+           AND s.date = $2
+           AND s.status = 'confirmed'
+           AND $3 < (CASE s.set_id WHEN 'morning' THEN 14 WHEN 'day' THEN 19 ELSE 23 END)
+           AND $4 > (CASE s.set_id WHEN 'morning' THEN 9  WHEN 'day' THEN 14 ELSE 19 END)
+         LIMIT 1`,
+        [input.hallId, input.date, input.startHour, input.endHour]
+      );
+      if (conflictRes.rows[0]) {
+        throw new ManualBlockConflictError(
+          String(conflictRes.rows[0].booking_id),
+          String(conflictRes.rows[0].set_id)
+        );
+      }
 
-  if (!sb) {
-    const mem = getMem();
-    const rec: ManualBlockRecord = {
-      id: mem.nextBlockId++,
-      hallId: input.hallId,
-      date: input.date,
-      startHour: input.startHour,
-      endHour: input.endHour,
-      note: input.note,
-      createdAt,
-    };
-    mem.blocks.unshift(rec);
-    return rec;
+      const res = await tx.query<ManualBlockRow>(
+        `INSERT INTO manual_blocks (hall_id, date, start_hour, end_hour, note)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING *`,
+        [input.hallId, input.date, input.startHour, input.endHour, input.note]
+      );
+      const row = res.rows[0];
+      if (!row) {
+        throw new DatabaseOperationError("createManualBlock", "No row returned");
+      }
+      return mapManualBlockRow(row);
+    });
+  } catch (err) {
+    if (err instanceof ManualBlockConflictError) throw err;
+    logDbError("createManualBlock", err);
+    if (err instanceof DatabaseOperationError) throw err;
+    throw new DatabaseOperationError("createManualBlock", err);
   }
-
-  const { data, error } = await sb
-    .from("manual_blocks")
-    .insert({
-      hall_id: input.hallId,
-      date: input.date,
-      start_hour: input.startHour,
-      end_hour: input.endHour,
-      note: input.note,
-      created_at: createdAt,
-    })
-    .select("*")
-    .single();
-
-  if (error || !data) {
-    logDbError("createManualBlock", error);
-    throw new Error(error?.message || "Не удалось сохранить блокировку слота");
-  }
-
-  return {
-    id: Number(data.id),
-    hallId: data.hall_id as HallId,
-    date: String(data.date),
-    startHour: Number(data.start_hour),
-    endHour: Number(data.end_hour),
-    note: String(data.note ?? ""),
-    createdAt: String(data.created_at),
-  };
 }
 
 export async function listManualBlocks(
   limit = 100
 ): Promise<ManualBlockRecord[]> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return getMem().blocks.slice(0, limit);
-  }
-
   try {
-    const { data, error } = await sb
-      .from("manual_blocks")
-      .select("*")
-      .order("date", { ascending: false })
-      .order("start_hour", { ascending: true })
-      .limit(limit);
-
-    if (error) {
-      logDbError("listManualBlocks", error);
-      return [];
-    }
-
-    return (data ?? []).map((r) => ({
-      id: Number(r.id),
-      hallId: r.hall_id as HallId,
-      date: String(r.date),
-      startHour: Number(r.start_hour),
-      endHour: Number(r.end_hour),
-      note: String(r.note ?? ""),
-      createdAt: String(r.created_at),
-    }));
+    const res = await pgQuery<ManualBlockRow>(
+      `SELECT * FROM manual_blocks
+       ORDER BY date DESC, start_hour ASC
+       LIMIT $1`,
+      [limit]
+    );
+    return res.rows.map(mapManualBlockRow);
   } catch (err) {
     logDbError("listManualBlocks", err);
-    return [];
+    throw new DatabaseOperationError("listManualBlocks", err);
   }
 }
 
@@ -990,53 +852,26 @@ export async function listManualBlocksForHallDate(
   hallId: HallId,
   date: string
 ): Promise<ManualBlockRecord[]> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return getMem().blocks.filter(
-      (b) => b.hallId === hallId && b.date === date
-    );
-  }
-
   try {
-    const { data, error } = await sb
-      .from("manual_blocks")
-      .select("*")
-      .eq("hall_id", hallId)
-      .eq("date", date)
-      .order("start_hour", { ascending: true });
-
-    if (error) {
-      logDbError("listManualBlocksForHallDate", error);
-      return [];
-    }
-
-    return (data ?? []).map((r) => ({
-      id: Number(r.id),
-      hallId: r.hall_id as HallId,
-      date: String(r.date),
-      startHour: Number(r.start_hour),
-      endHour: Number(r.end_hour),
-      note: String(r.note ?? ""),
-      createdAt: String(r.created_at),
-    }));
+    const res = await pgQuery<ManualBlockRow>(
+      `SELECT * FROM manual_blocks
+       WHERE hall_id = $1 AND date = $2
+       ORDER BY start_hour ASC`,
+      [hallId, date]
+    );
+    return res.rows.map(mapManualBlockRow);
   } catch (err) {
     logDbError("listManualBlocksForHallDate", err);
-    return [];
+    throw new DatabaseOperationError("listManualBlocksForHallDate", err);
   }
 }
 
 export async function deleteManualBlock(id: number): Promise<void> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    const mem = getMem();
-    mem.blocks = mem.blocks.filter((b) => b.id !== id);
-    return;
-  }
-
-  const { error } = await sb.from("manual_blocks").delete().eq("id", id);
-  if (error) {
-    logDbError("deleteManualBlock", error);
-    throw new DatabaseOperationError("deleteManualBlock", error);
+  try {
+    await pgQuery("DELETE FROM manual_blocks WHERE id = $1", [id]);
+  } catch (err) {
+    logDbError("deleteManualBlock", err);
+    throw new DatabaseOperationError("deleteManualBlock", err);
   }
 }
 
@@ -1045,74 +880,83 @@ export async function deleteManualBlock(id: number): Promise<void> {
 // ============================================================================
 
 export async function getSetting(key: string): Promise<string | null> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return getMem().settings[key] ?? null;
+  if (FORBIDDEN_SECRET_SETTING_KEYS.has(key)) {
+    throw new Error(
+      `Reading secret key "${key}" from settings table is forbidden; use environment variables`
+    );
   }
 
   try {
-    const { data, error } = await sb
-      .from("settings")
-      .select("value")
-      .eq("key", key)
-      .maybeSingle();
-
-    if (error) {
-      logDbError(`getSetting(${key})`, error);
-      return getMem().settings[key] ?? null;
-    }
-
-    return data && typeof data.value === "string" && data.value.length > 0
-      ? data.value
-      : null;
+    const res = await pgQuery<Pick<SettingRow, "value">>(
+      "SELECT value FROM settings WHERE key = $1 LIMIT 1",
+      [key]
+    );
+    const val = res.rows[0]?.value;
+    return typeof val === "string" && val.length > 0 ? val : null;
   } catch (err) {
     logDbError(`getSetting(${key})`, err);
-    return getMem().settings[key] ?? null;
+    throw new DatabaseOperationError(`getSetting(${key})`, err);
   }
 }
 
 export async function setSetting(key: string, value: string): Promise<void> {
+  if (FORBIDDEN_SECRET_SETTING_KEYS.has(key)) {
+    throw new Error(
+      `Storing secret key "${key}" in settings table is forbidden; configure it in .env`
+    );
+  }
+
   const clean = value.trim();
-  getMem().settings[key] = clean;
-
-  const sb = getSupabaseAdmin();
-  if (!sb) return;
-
   try {
-    const { error } = await sb
-      .from("settings")
-      .upsert(
-        { key, value: clean, updated_at: new Date().toISOString() },
-        { onConflict: "key" }
-      );
-    if (error) {
-      logDbError(`setSetting(${key})`, error);
-      throw new Error(error.message);
-    }
+    await pgQuery(
+      `INSERT INTO settings (key, value, updated_at)
+       VALUES ($1, $2, now())
+       ON CONFLICT (key) DO UPDATE
+       SET value = EXCLUDED.value,
+           updated_at = EXCLUDED.updated_at`,
+      [key, clean]
+    );
   } catch (err) {
     logDbError(`setSetting(${key})`, err);
-    throw err;
+    throw new DatabaseOperationError(`setSetting(${key})`, err);
   }
 }
 
 export async function isPrintPackEnabled(): Promise<boolean> {
-  const val = await getSetting("enable_print_pack");
-  if (val === null) return true;
-  return val !== "false";
+  try {
+    const val = await getSetting("enable_print_pack");
+    if (val === null) return true;
+    return val !== "false";
+  } catch {
+    // Public storefront SSR falls back to static default constant without storing anything in RAM
+    return true;
+  }
 }
 
+/**
+ * Секретный токен бота читается строго из серверного окружения (TELEGRAM_BOT_TOKEN).
+ * Несекретный ID чата уведомлений берётся из TELEGRAM_CHAT_ID или таблицы settings.
+ */
 export async function getTelegramConfig(): Promise<{
   botToken: string | null;
   chatId: string | null;
 }> {
-  const [dbToken, dbChat] = await Promise.all([
-    getSetting("telegram_bot_token"),
-    getSetting("telegram_chat_id"),
-  ]);
-  const botToken =
-    dbToken || process.env.TELEGRAM_BOT_TOKEN?.trim() || null;
-  const chatId = dbChat || process.env.TELEGRAM_CHAT_ID?.trim() || null;
-  return { botToken, chatId };
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || null;
+  const envChatId = process.env.TELEGRAM_CHAT_ID?.trim() || null;
+
+  let dbChatId: string | null = null;
+  if (isDatabaseConfigured()) {
+    try {
+      dbChatId = await getSetting("telegram_chat_id");
+    } catch {
+      dbChatId = null;
+    }
+  }
+
+  return {
+    botToken,
+    chatId: dbChatId || envChatId,
+  };
 }
 
 // ============================================================================
@@ -1122,33 +966,41 @@ export async function getTelegramConfig(): Promise<{
 export async function logProposalEvent(
   input: ProposalLogRecord
 ): Promise<void> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    getMem().proposals.unshift({
-      ...input,
-      createdAt: new Date().toISOString(),
-    });
-    return;
-  }
-
   try {
-    const { error } = await sb.from("proposal_logs").insert({
-      hall_id: input.hallId,
-      event_date: input.eventDate,
-      start_time: input.startTime,
-      hours: input.hours,
-      guests: input.guests,
-      seating: input.seating,
-      addons_json: input.addons,
-      print_items_json: input.printItems,
-      payer_type: input.payerType,
-      inn: input.inn,
-      company_name: input.companyName,
-      total_rub: input.totalRub,
-    });
-    if (error) logDbError("logProposalEvent", error);
+    await pgQuery(
+      `INSERT INTO proposal_logs (
+         hall_id,
+         event_date,
+         start_time,
+         hours,
+         guests,
+         seating,
+         addons_json,
+         print_items_json,
+         payer_type,
+         inn,
+         company_name,
+         total_rub
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10, $11, $12)`,
+      [
+        input.hallId,
+        input.eventDate,
+        input.startTime,
+        input.hours,
+        input.guests,
+        input.seating,
+        JSON.stringify(input.addons),
+        JSON.stringify(input.printItems),
+        input.payerType,
+        input.inn,
+        input.companyName,
+        input.totalRub,
+      ]
+    );
   } catch (err) {
     logDbError("logProposalEvent", err);
+    throw new DatabaseOperationError("logProposalEvent", err);
   }
 }
 
@@ -1159,30 +1011,15 @@ export async function logProposalEvent(
 export async function getGuestEventBySlug(
   slug: string
 ): Promise<GuestEventRecord | null> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return getMem().guestEvents[slug] ?? null;
-  }
-
   try {
-    const { data, error } = await sb
-      .from("guest_events")
-      .select("*")
-      .eq("slug", slug)
-      .maybeSingle();
-
-    if (error) {
-      logDbError("getGuestEventBySlug", error);
-      return slug === "demo" ? (getMem().guestEvents["demo"] ?? null) : null;
-    }
-
-    if (!data && slug === "demo") {
-      return getMem().guestEvents["demo"] ?? null;
-    }
-    return data ? mapGuestEventRow(data) : null;
+    const res = await pgQuery<GuestEventRow>(
+      "SELECT * FROM guest_events WHERE slug = $1 LIMIT 1",
+      [slug]
+    );
+    return res.rows[0] ? mapGuestEventRow(res.rows[0]) : null;
   } catch (err) {
     logDbError("getGuestEventBySlug", err);
-    return slug === "demo" ? (getMem().guestEvents["demo"] ?? null) : null;
+    throw new DatabaseOperationError("getGuestEventBySlug", err);
   }
 }
 
@@ -1196,62 +1033,63 @@ export async function createOrUpdateGuestEvent(input: {
   endTime: string;
   organizerNote?: string | null;
 }): Promise<GuestEventRecord> {
-  const sb = getSupabaseAdmin();
-  const createdAt = new Date().toISOString();
+  try {
+    return await withPgTransaction(async (tx) => {
+      const res = await tx.query<GuestEventRow>(
+        `INSERT INTO guest_events (
+           slug,
+           booking_id,
+           title,
+           hall_id,
+           event_date,
+           start_time,
+           end_time,
+           organizer_note
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (slug) DO UPDATE
+         SET booking_id = EXCLUDED.booking_id,
+             title = EXCLUDED.title,
+             hall_id = EXCLUDED.hall_id,
+             event_date = EXCLUDED.event_date,
+             start_time = EXCLUDED.start_time,
+             end_time = EXCLUDED.end_time,
+             organizer_note = EXCLUDED.organizer_note
+         RETURNING *`,
+        [
+          input.slug,
+          input.bookingId,
+          input.title,
+          input.hallId,
+          input.eventDate,
+          input.startTime,
+          input.endTime,
+          input.organizerNote ?? null,
+        ]
+      );
 
-  if (!sb) {
-    const mem = getMem();
-    const rec: GuestEventRecord = {
-      slug: input.slug,
-      bookingId: input.bookingId,
-      title: input.title,
-      hallId: input.hallId,
-      eventDate: input.eventDate,
-      startTime: input.startTime,
-      endTime: input.endTime,
-      organizerNote: input.organizerNote ?? null,
-      createdAt,
-    };
-    mem.guestEvents[input.slug] = rec;
-    if (input.bookingId) {
-      const b = mem.bookings.find((item) => item.id === input.bookingId);
-      if (b) b.eventSlug = input.slug;
-    }
-    return rec;
+      const row = res.rows[0];
+      if (!row) {
+        throw new DatabaseOperationError(
+          "createOrUpdateGuestEvent",
+          "No row returned"
+        );
+      }
+
+      if (input.bookingId) {
+        await tx.query("UPDATE bookings SET event_slug = $1 WHERE id = $2", [
+          input.slug,
+          input.bookingId,
+        ]);
+      }
+
+      return mapGuestEventRow(row);
+    });
+  } catch (err) {
+    logDbError("createOrUpdateGuestEvent", err);
+    if (err instanceof DatabaseOperationError) throw err;
+    throw new DatabaseOperationError("createOrUpdateGuestEvent", err);
   }
-
-  const { data, error } = await sb
-    .from("guest_events")
-    .upsert(
-      {
-        slug: input.slug,
-        booking_id: input.bookingId,
-        title: input.title,
-        hall_id: input.hallId,
-        event_date: input.eventDate,
-        start_time: input.startTime,
-        end_time: input.endTime,
-        organizer_note: input.organizerNote ?? null,
-      },
-      { onConflict: "slug" }
-    )
-    .select("*")
-    .single();
-
-  if (error || !data) {
-    logDbError("createOrUpdateGuestEvent", error);
-    throw new Error(error?.message || "Не удалось сохранить страницу приглашения");
-  }
-
-  if (input.bookingId) {
-    const { error: linkErr } = await sb
-      .from("bookings")
-      .update({ event_slug: input.slug })
-      .eq("id", input.bookingId);
-    if (linkErr) logDbError("linkBookingEventSlug", linkErr);
-  }
-
-  return mapGuestEventRow(data);
 }
 
 // ============================================================================
@@ -1259,58 +1097,30 @@ export async function createOrUpdateGuestEvent(input: {
 // ============================================================================
 
 export async function listVipOffers(limit = 50): Promise<VipOfferRecord[]> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return Object.values(getMem().vipOffers)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, limit);
-  }
-
   try {
-    const { data, error } = await sb
-      .from("vip_offers")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .limit(limit);
-
-    if (error) {
-      logDbError("listVipOffers", error);
-      return [];
-    }
-    return (data ?? []).map(mapVipOfferRow);
+    const res = await pgQuery<VipOfferRow>(
+      "SELECT * FROM vip_offers ORDER BY created_at DESC LIMIT $1",
+      [limit]
+    );
+    return res.rows.map(mapVipOfferRow);
   } catch (err) {
     logDbError("listVipOffers", err);
-    return [];
+    throw new DatabaseOperationError("listVipOffers", err);
   }
 }
 
 export async function getVipOfferBySlug(
   slug: string
 ): Promise<VipOfferRecord | null> {
-  const sb = getSupabaseAdmin();
-  if (!sb) {
-    return getMem().vipOffers[slug] ?? null;
-  }
-
   try {
-    const { data, error } = await sb
-      .from("vip_offers")
-      .select("*")
-      .eq("slug", slug)
-      .maybeSingle();
-
-    if (error) {
-      logDbError("getVipOfferBySlug", error);
-      return slug === "demo" ? (getMem().vipOffers["demo"] ?? null) : null;
-    }
-
-    if (!data && slug === "demo") {
-      return getMem().vipOffers["demo"] ?? null;
-    }
-    return data ? mapVipOfferRow(data) : null;
+    const res = await pgQuery<VipOfferRow>(
+      "SELECT * FROM vip_offers WHERE slug = $1 LIMIT 1",
+      [slug]
+    );
+    return res.rows[0] ? mapVipOfferRow(res.rows[0]) : null;
   } catch (err) {
     logDbError("getVipOfferBySlug", err);
-    return slug === "demo" ? (getMem().vipOffers["demo"] ?? null) : null;
+    throw new DatabaseOperationError("getVipOfferBySlug", err);
   }
 }
 
@@ -1323,82 +1133,67 @@ export async function createVipOffer(input: {
   comment: string | null;
   validUntil: string;
 }): Promise<VipOfferRecord> {
-  const sb = getSupabaseAdmin();
-  const createdAt = new Date().toISOString();
-
-  if (!sb) {
-    const rec: VipOfferRecord = {
-      slug: input.slug,
-      clientName: input.clientName,
-      hallId: input.hallId,
-      durationLabel: input.durationLabel,
-      customPriceRub: input.customPriceRub,
-      comment: input.comment,
-      validUntil: input.validUntil,
-      status: "sent",
-      clientContact: null,
-      acceptedAt: null,
-      createdAt,
-    };
-    getMem().vipOffers[input.slug] = rec;
-    return rec;
+  try {
+    const res = await pgQuery<VipOfferRow>(
+      `INSERT INTO vip_offers (
+         slug,
+         client_name,
+         hall_id,
+         duration_label,
+         custom_price_rub,
+         comment,
+         valid_until,
+         status
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'sent')
+       ON CONFLICT (slug) DO UPDATE
+       SET client_name = EXCLUDED.client_name,
+           hall_id = EXCLUDED.hall_id,
+           duration_label = EXCLUDED.duration_label,
+           custom_price_rub = EXCLUDED.custom_price_rub,
+           comment = EXCLUDED.comment,
+           valid_until = EXCLUDED.valid_until,
+           status = 'sent'
+       RETURNING *`,
+      [
+        input.slug,
+        input.clientName,
+        input.hallId,
+        input.durationLabel,
+        input.customPriceRub,
+        input.comment,
+        input.validUntil,
+      ]
+    );
+    const row = res.rows[0];
+    if (!row) {
+      throw new DatabaseOperationError("createVipOffer", "No row returned");
+    }
+    return mapVipOfferRow(row);
+  } catch (err) {
+    logDbError("createVipOffer", err);
+    if (err instanceof DatabaseOperationError) throw err;
+    throw new DatabaseOperationError("createVipOffer", err);
   }
-
-  const { data, error } = await sb
-    .from("vip_offers")
-    .upsert(
-      {
-        slug: input.slug,
-        client_name: input.clientName,
-        hall_id: input.hallId,
-        duration_label: input.durationLabel,
-        custom_price_rub: input.customPriceRub,
-        comment: input.comment,
-        valid_until: input.validUntil,
-        status: "sent",
-      },
-      { onConflict: "slug" }
-    )
-    .select("*")
-    .single();
-
-  if (error || !data) {
-    logDbError("createVipOffer", error);
-    throw new Error(error?.message || "Не удалось создать VIP-предложение");
-  }
-  return mapVipOfferRow(data);
 }
 
 export async function acceptVipOffer(
   slug: string,
   clientContact: string | null
 ): Promise<VipOfferRecord | null> {
-  const acceptedAt = new Date().toISOString();
-  const sb = getSupabaseAdmin();
-
-  if (!sb) {
-    const offer = getMem().vipOffers[slug];
-    if (!offer) return null;
-    offer.status = "accepted";
-    offer.clientContact = clientContact;
-    offer.acceptedAt = acceptedAt;
-    return offer;
+  try {
+    const res = await pgQuery<VipOfferRow>(
+      `UPDATE vip_offers
+       SET status = 'accepted',
+           client_contact = $2,
+           accepted_at = now()
+       WHERE slug = $1
+       RETURNING *`,
+      [slug, clientContact]
+    );
+    return res.rows[0] ? mapVipOfferRow(res.rows[0]) : null;
+  } catch (err) {
+    logDbError("acceptVipOffer", err);
+    throw new DatabaseOperationError("acceptVipOffer", err);
   }
-
-  const { data, error } = await sb
-    .from("vip_offers")
-    .update({
-      status: "accepted",
-      client_contact: clientContact,
-      accepted_at: acceptedAt,
-    })
-    .eq("slug", slug)
-    .select("*")
-    .maybeSingle();
-
-  if (error) {
-    logDbError("acceptVipOffer", error);
-    throw new DatabaseOperationError("acceptVipOffer", error);
-  }
-  return data ? mapVipOfferRow(data) : null;
 }

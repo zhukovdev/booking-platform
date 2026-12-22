@@ -102,7 +102,7 @@ export default async function VipOfferPage({ params }: VipOfferPageProps) {
                     Парковка во дворе
                   </strong>
                   <span className="text-warm-muted">
-                    Закрытый двор на ул. Примерная, 1 в 5 минутах от метро.
+                    Закрытый двор на ул. Примерная, 8 в 5 минутах от метро.
                   </span>
                 </div>
                 <div>
@@ -119,7 +119,7 @@ export default async function VipOfferPage({ params }: VipOfferPageProps) {
                     Тихий двор здания
                   </strong>
                   <span className="text-warm-muted">
-                    Вход со двора на ул. Примерная, 1 в 5 минутах от метро без турникетов БЦ.
+                    Вход со двора на ул. Примерная, 8 в 5 минутах от метро без турникетов БЦ.
                   </span>
                 </div>
                 <div>

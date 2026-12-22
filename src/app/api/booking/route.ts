@@ -9,12 +9,13 @@ import {
 } from "@/data/halls";
 import { generateBookingId } from "@/lib/booking-id";
 import {
+  BookingRecord,
   DatabaseOperationError,
-  createBooking,
-  deleteBookingById,
+  createBookingsGroup,
   isPrintPackEnabled,
 } from "@/lib/db";
 import { readJsonBodyWithLimit } from "@/lib/http";
+import { syncBookingGroupToGoogleSheets } from "@/lib/google-sheets";
 import { normalizeInn } from "@/lib/inn";
 import {
   DaySetSelection,
@@ -32,6 +33,7 @@ import { isRangeAvailable } from "@/lib/schedule";
 import { getHallDayAvailability } from "@/lib/schedule.server";
 import {
   BookingRequestSchema,
+  isNotPastMoscowDate,
   normalizeSeatingInput,
 } from "@/lib/schemas";
 import {
@@ -151,6 +153,15 @@ export async function POST(request: Request) {
         { status: 400, headers: baseHeaders }
       );
     }
+    if (daySelections.some((d) => !isNotPastMoscowDate(d.date))) {
+      return NextResponse.json(
+        {
+          error:
+            "Нельзя забронировать зал на прошедшую дату. Выберите сегодняшнюю или будущую дату.",
+        },
+        { status: 400, headers: baseHeaders }
+      );
+    }
     if (daySelections.some((d) => hasMiddayGap(d.setIds))) {
       return NextResponse.json(
         {
@@ -184,7 +195,7 @@ export async function POST(request: Request) {
       );
     }
 
-    // Verify availability of all selected dates & pools against live Supabase
+    // Verify availability of all selected dates & pools against live PostgreSQL
     const uniqueDates = Array.from(
       new Set(breakdown.pools.map((p) => p.date))
     );
@@ -260,10 +271,8 @@ export async function POST(request: Request) {
     const primaryTotal = Math.max(0, breakdown.grandTotal - sumNonPrimary);
     const createdAtIso = new Date().toISOString();
 
-    const insertedRowIds: string[] = [];
-    try {
-      for (let idx = 0; idx < breakdown.pools.length; idx++) {
-        const pool = breakdown.pools[idx];
+    const recordsToInsert: BookingRecord[] = breakdown.pools.map(
+      (pool, idx) => {
         const rowId =
           breakdown.pools.length === 1
             ? baseBookingId
@@ -279,7 +288,7 @@ export async function POST(request: Request) {
           setupNote: idx === 0 ? setupNote : undefined,
         });
 
-        await createBooking({
+        return {
           id: rowId,
           groupId: baseBookingId,
           source: "site",
@@ -301,31 +310,12 @@ export async function POST(request: Request) {
           status: "pending",
           eventSlug: null,
           createdAt: createdAtIso,
-        });
-        insertedRowIds.push(rowId);
+        };
       }
-    } catch (dbErr) {
-      // Roll back partially inserted rows if a multi-pool booking failed midway
-      await Promise.allSettled(
-        insertedRowIds.map((id) => deleteBookingById(id))
-      );
+    );
 
-      if (dbErr instanceof DatabaseOperationError) {
-        console.error("[BookingAPI:DatabaseUnavailable]", {
-          requestId,
-          bookingId: baseBookingId,
-          message: dbErr.message,
-        });
-        return NextResponse.json(
-          {
-            error:
-              "Сервис бронирования временно недоступен. Пожалуйста, повторите отправку через минуту или позвоните нам.",
-          },
-          { status: 503, headers: baseHeaders }
-        );
-      }
-      throw dbErr;
-    }
+    const insertedRows = await createBookingsGroup(recordsToInsert);
+    await syncBookingGroupToGoogleSheets(insertedRows, "Новая заявка с сайта");
 
     const scheduleLines = breakdown.daySelections.map((d) => {
       if (d.setIds.length === 3) {
@@ -429,7 +419,29 @@ export async function POST(request: Request) {
       { headers: baseHeaders }
     );
   } catch (err) {
-    console.error("[BookingAPI:UnhandledError]", { requestId, err });
+    if (err instanceof DatabaseOperationError) {
+      console.error(
+        JSON.stringify({
+          scope: "api.booking.dbUnavailable",
+          requestId,
+          operation: err.scope,
+        })
+      );
+      return NextResponse.json(
+        {
+          error:
+            "Сервис бронирования временно недоступен. Пожалуйста, повторите отправку через минуту или позвоните нам.",
+        },
+        { status: 503, headers: { "X-Request-Id": requestId } }
+      );
+    }
+    console.error(
+      JSON.stringify({
+        scope: "api.booking.unhandledError",
+        requestId,
+        message: err instanceof Error ? err.message : "Unknown error",
+      })
+    );
     return NextResponse.json(
       { error: "Не удалось обработать заявку. Попробуйте ещё раз." },
       { status: 500, headers: { "X-Request-Id": requestId } }

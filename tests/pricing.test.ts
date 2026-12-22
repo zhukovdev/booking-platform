@@ -92,7 +92,7 @@ describe("pricing & rental pools", () => {
     const encoded = encodeBookingAddonsWithMeta({
       addonIds: ["flipchart", "custom_setup"],
       poolSetIds: ["morning", "day"],
-      groupId: "SH8-ABCD2345",
+      groupId: "BKG-ABCD2345",
       totalSetsInBooking: 3,
       requestIndividualTerms: true,
       setupNote: "П-образная расстановка столов",
@@ -101,14 +101,14 @@ describe("pricing & rental pools", () => {
     const decoded = decodeBookingAddonsWithMeta(encoded);
     expect(decoded.addonIds).toEqual(["flipchart", "custom_setup"]);
     expect(decoded.poolSetIds).toEqual(["morning", "day"]);
-    expect(decoded.groupId).toBe("SH8-ABCD2345");
+    expect(decoded.groupId).toBe("BKG-ABCD2345");
     expect(decoded.totalSetsInBooking).toBe(3);
     expect(decoded.requestIndividualTerms).toBe(true);
     expect(decoded.setupNote).toBe("П-образная расстановка столов");
 
     expect(
-      getBookingGroupId({ id: "SH8-ABCD2345-1", groupId: null, addons: encoded })
-    ).toBe("SH8-ABCD2345");
+      getBookingGroupId({ id: "BKG-ABCD2345-1", groupId: null, addons: encoded })
+    ).toBe("BKG-ABCD2345");
   });
 
   it("maps time ranges to overlapping rental sets identically to SQL trigger", () => {

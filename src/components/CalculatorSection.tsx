@@ -779,7 +779,7 @@ export function CalculatorSection({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${result.bookingId}-shchepkina8.ics`;
+    a.download = `${result.bookingId}-booking.ics`;
     document.body.appendChild(a);
     a.click();
     a.remove();

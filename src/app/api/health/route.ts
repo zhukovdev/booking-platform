@@ -1,22 +1,34 @@
 import { NextResponse } from "next/server";
-import { checkSupabaseHealth, getTelegramConfig } from "@/lib/db";
+import { checkDatabaseHealth, getTelegramConfig } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const [supabase, tg] = await Promise.all([
-    checkSupabaseHealth(),
+  const [db, tg] = await Promise.all([
+    checkDatabaseHealth(),
     getTelegramConfig(),
   ]);
 
-  return NextResponse.json({
-    ok: supabase.connected || !supabase.configured,
-    timestamp: new Date().toISOString(),
-    supabase,
-    telegram: {
-      hasToken: Boolean(tg.botToken),
-      hasChatId: Boolean(tg.chatId),
-      ready: Boolean(tg.botToken && tg.chatId),
+  const ok = db.configured && db.connected;
+
+  return NextResponse.json(
+    {
+      ok,
+      timestamp: new Date().toISOString(),
+      db: {
+        connected: db.connected,
+      },
+      telegram: {
+        hasToken: Boolean(tg.botToken),
+        hasChatId: Boolean(tg.chatId),
+        ready: Boolean(tg.botToken && tg.chatId),
+      },
     },
-  });
+    {
+      status: ok ? 200 : 503,
+      headers: {
+        "Cache-Control": "no-store",
+      },
+    }
+  );
 }
