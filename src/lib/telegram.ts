@@ -38,6 +38,7 @@ export interface TelegramInlineButton {
 }
 
 const CARD_FOOTER_DIVIDER = "\n\n━━━━━━━━━━━━━━\n";
+const TELEGRAM_HTTP_TIMEOUT_MS = 8_000;
 
 function nowMoscowLabel(): string {
   return new Intl.DateTimeFormat("ru-RU", {
@@ -415,6 +416,7 @@ async function tgApiCall(
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
         cache: "no-store",
+        signal: AbortSignal.timeout(TELEGRAM_HTTP_TIMEOUT_MS),
       }
     );
     return (await res.json().catch(() => ({ ok: false }))) as {
@@ -474,7 +476,10 @@ export async function autoDiscoverTelegramChatId(
 
     const whInfoRes = await fetch(
       `https://api.telegram.org/bot${botToken}/getWebhookInfo`,
-      { cache: "no-store" }
+      {
+        cache: "no-store",
+        signal: AbortSignal.timeout(TELEGRAM_HTTP_TIMEOUT_MS),
+      }
     );
     const whInfo = await whInfoRes.json();
     if (!whInfo.ok) {
@@ -490,12 +495,16 @@ export async function autoDiscoverTelegramChatId(
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ drop_pending_updates: false }),
+        signal: AbortSignal.timeout(TELEGRAM_HTTP_TIMEOUT_MS),
       });
     }
 
     const res = await fetch(
       `https://api.telegram.org/bot${botToken}/getUpdates?limit=20`,
-      { cache: "no-store" }
+      {
+        cache: "no-store",
+        signal: AbortSignal.timeout(TELEGRAM_HTTP_TIMEOUT_MS),
+      }
     );
     const json = await res.json();
 
@@ -504,6 +513,7 @@ export async function autoDiscoverTelegramChatId(
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: previousWebhookUrl }),
+        signal: AbortSignal.timeout(TELEGRAM_HTTP_TIMEOUT_MS),
       }).catch(() => {});
     }
 
@@ -1287,7 +1297,9 @@ export async function sendTelegramMessage(
   text: string,
   inlineButtons?: TelegramInlineButton[][]
 ): Promise<boolean> {
-  let { botToken, chatId } = await getTelegramConfig();
+  const cfg = await getTelegramConfig();
+  const { botToken } = cfg;
+  let { chatId } = cfg;
   if (!botToken) return false;
 
   if (!chatId) {
@@ -1315,6 +1327,7 @@ export async function sendTelegramMessage(
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(TELEGRAM_HTTP_TIMEOUT_MS),
       }
     );
     if (!res.ok) {

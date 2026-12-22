@@ -6,7 +6,7 @@ export type MetrikaGoal =
   | "calendar_ics_download"
   | "guest_memo_copy";
 
-const METRIKA_COUNTER_ID = Number(process.env.NEXT_PUBLIC_METRIKA_ID ?? 0);
+const METRIKA_COUNTER_ID = 10000000;
 
 declare global {
   interface Window {
@@ -26,7 +26,7 @@ export function reachGoal(
   if (typeof window === "undefined") return;
   if (typeof window.ym === "function") {
     try {
-      if (METRIKA_COUNTER_ID) window.ym(METRIKA_COUNTER_ID, "reachGoal", goal, params);
+      window.ym(METRIKA_COUNTER_ID, "reachGoal", goal, params);
     } catch {
       // Ignore analytics errors
     }

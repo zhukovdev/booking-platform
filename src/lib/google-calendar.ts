@@ -10,6 +10,7 @@ const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar";
 const GOOGLE_CALENDAR_API = "https://www.googleapis.com/calendar/v3";
 const MOSCOW_TZ = "Europe/Moscow";
+const GOOGLE_HTTP_TIMEOUT_MS = 8_000;
 
 interface GoogleServiceAccountConfig {
   clientEmail: string;
@@ -31,6 +32,10 @@ export interface CreateCalendarEventInput {
 }
 
 let cachedToken: { accessToken: string; expiresAtMs: number } | null = null;
+
+export function resetGoogleCalendarTokenCache(): void {
+  cachedToken = null;
+}
 
 function normalizePrivateKey(raw: string): string {
   let cleaned = raw.trim();
@@ -120,6 +125,7 @@ async function getAccessToken(cfg: GoogleServiceAccountConfig): Promise<string> 
       assertion,
     }).toString(),
     cache: "no-store",
+    signal: AbortSignal.timeout(GOOGLE_HTTP_TIMEOUT_MS),
   });
 
   const data = (await res.json().catch(() => ({}))) as {
@@ -208,6 +214,7 @@ export async function createCalendarEvent(
       },
     }),
     cache: "no-store",
+    signal: AbortSignal.timeout(GOOGLE_HTTP_TIMEOUT_MS),
   });
 
   const data = (await res.json().catch(() => ({}))) as {
@@ -250,6 +257,7 @@ export async function deleteCalendarEvent(googleEventId: string): Promise<void> 
       Authorization: `Bearer ${token}`,
     },
     cache: "no-store",
+    signal: AbortSignal.timeout(GOOGLE_HTTP_TIMEOUT_MS),
   });
 
   if (res.ok || res.status === 404 || res.status === 410) {

@@ -1,7 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { isSupabaseConfigured } from "@/lib/supabase";
 
-export const ADMIN_COOKIE_NAME = "sh8_admin_auth";
+export const ADMIN_COOKIE_NAME = "bkg_admin_auth";
 export const ADMIN_SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
 
 const DEV_ONLY_DEMO_PASSWORD = "demo-admin";
@@ -21,17 +20,13 @@ function getExpectedPasswordDigest(): Buffer | null {
     return sha256Buffer(configuredPassword);
   }
 
-  // Never allow a fallback password in production when Supabase is connected
-  if (process.env.NODE_ENV === "production" && isSupabaseConfigured()) {
+  // Never allow a fallback password in production
+  if (process.env.NODE_ENV === "production") {
     return null;
   }
 
-  // Local dev / memory-only demo fallback
-  if (process.env.NODE_ENV !== "production") {
-    return sha256Buffer(DEV_ONLY_DEMO_PASSWORD);
-  }
-
-  return null;
+  // Local dev fallback when neither ADMIN_PASSWORD nor ADMIN_PASSWORD_SHA256 is set
+  return sha256Buffer(DEV_ONLY_DEMO_PASSWORD);
 }
 
 function getSessionSigningKey(): Buffer | null {
@@ -44,7 +39,7 @@ function getSessionSigningKey(): Buffer | null {
     : expectedDigest;
 
   return createHmac("sha256", keyMaterial)
-    .update("sh8-admin-session-signing-key-v1", "utf8")
+    .update("bkg-admin-session-signing-key-v1", "utf8")
     .digest();
 }
 

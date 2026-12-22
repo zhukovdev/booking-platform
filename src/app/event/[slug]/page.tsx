@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import { ArrowUpRight, MapPin } from "lucide-react";
 import { HALLS, SITE_CONTACTS } from "@/data/halls";
 import { getGuestEventBySlug } from "@/lib/db";
+import { buildGuestEventMetadata } from "@/lib/seo-metadata";
 import { EventIcsButton } from "@/components/EventIcsButton";
 
 export const dynamic = "force-dynamic";
@@ -29,13 +30,7 @@ export async function generateMetadata({
 }: GuestEventPageProps): Promise<Metadata> {
   const { slug } = await params;
   const event = await getGuestEventBySlug(slug);
-  if (!event) {
-    return { title: "Приглашение не найдено — Площадка" };
-  }
-  return {
-    title: `${event.title} — Приглашение на Площадка`,
-    description: `Ждём вас ${event.eventDate} в ${event.startTime}. Адрес: г. Москва, ул. Примерная, д. 1 (5 мин от метро).`,
-  };
+  return buildGuestEventMetadata(event);
 }
 
 export default async function GuestEventPage({ params }: GuestEventPageProps) {
@@ -111,7 +106,7 @@ export default async function GuestEventPage({ params }: GuestEventPageProps) {
                   {SITE_CONTACTS.address}
                 </strong>
                 <span className="block text-xs text-muted mt-0.5">
-                  Историческое здание в центре города · вход со двора,{" "}
+                  Исторический историческое здание в центре города · вход со двора,{" "}
                   {hall.floor} этаж
                 </span>
               </div>
@@ -198,7 +193,7 @@ export default async function GuestEventPage({ params }: GuestEventPageProps) {
 
           <div className="lg:col-span-6 bg-surface border border-hairline min-h-[320px] relative">
             <iframe
-              title="Карта проезда на ул. Примерная, 1"
+              title="Карта проезда на ул. Примерная, 8"
               src="https://yandex.ru/map-widget/v1/?ll=37.617600%2C55.755800&z=16&pt=37.617600,55.755800,pm2rdm"
               className="absolute inset-0 h-full w-full border-0"
               loading="lazy"

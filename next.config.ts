@@ -15,6 +15,8 @@ const SECURITY_HEADERS = [
 ];
 
 const nextConfig: NextConfig = {
+  output: "standalone",
+  trailingSlash: false,
   poweredByHeader: false,
   images: {
     formats: ["image/avif", "image/webp"],
@@ -32,22 +34,32 @@ const nextConfig: NextConfig = {
       {
         source: "/index.html",
         destination: "/",
-        permanent: true,
+        statusCode: 301,
+      },
+      {
+        source: "/index.php",
+        destination: "/",
+        statusCode: 301,
+      },
+      {
+        source: "/mail.php",
+        destination: "/",
+        statusCode: 301,
       },
       {
         source: "/privacy-policy.html",
         destination: "/privacy",
-        permanent: true,
+        statusCode: 301,
       },
       {
         source: "/hall-rental.html",
         destination: "/",
-        permanent: true,
+        statusCode: 301,
       },
       {
         source: "/spasibo.html",
-        destination: "/#calculator",
-        permanent: true,
+        destination: "/",
+        statusCode: 301,
       },
     ];
   },

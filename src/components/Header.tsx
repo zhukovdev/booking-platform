@@ -28,7 +28,7 @@ export function Header() {
               ПЛОЩАДКА
             </a>
             <span className="hidden xl:inline-block border-l border-hairline pl-4 text-xs text-muted">
-              Историческое здание в центре города
+              Исторический историческое здание в центре города
             </span>
           </div>
 

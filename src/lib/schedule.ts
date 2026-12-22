@@ -12,7 +12,7 @@ export interface BusyInterval {
 export interface DayAvailability {
   hallId: HallId;
   date: string;
-  source: "supabase" | "memory-demo";
+  source: "postgres";
   openHour: number;
   closeHour: number;
   busyIntervals: BusyInterval[];

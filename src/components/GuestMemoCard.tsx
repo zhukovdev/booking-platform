@@ -6,7 +6,7 @@ import { SITE_CONTACTS } from "@/data/halls";
 import { reachGoal } from "@/lib/analytics";
 
 export const GUEST_MEMO_TEXT = [
-  "Памятка для гостей — историческое здание на Площадка",
+  "Памятка для гостей — исторический историческое здание на Площадка",
   `Адрес: ${SITE_CONTACTS.address}`,
   "Как дойти от метро:",
   "• метро — 5 минут пешком",

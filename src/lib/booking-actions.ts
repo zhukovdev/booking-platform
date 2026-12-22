@@ -1,5 +1,4 @@
 import { revalidatePath } from "next/cache";
-import { generateBookingId } from "@/lib/booking-id";
 import {
   ADDON_OPTIONS,
   HallId,
@@ -7,20 +6,23 @@ import {
   SetId,
   getAddonOptionsForHall,
 } from "@/data/halls";
+import { generateBookingId } from "@/lib/booking-id";
 import {
   BookingRecord,
   GroupDbConflict,
   cancelBookingGroupInDb,
   confirmBookingGroupInDb,
-  deleteBookingById,
-  insertBookingStrict,
+  createBookingsGroup,
+  deleteBookingsByGroup,
   listBookingsByGroup,
   setBookingGoogleEventId,
 } from "@/lib/db";
 import {
   createCalendarEvent,
   deleteCalendarEvent,
+  isGoogleCalendarConfigured,
 } from "@/lib/google-calendar";
+import { syncBookingGroupToGoogleSheets } from "@/lib/google-sheets";
 import {
   calculateSetRentalPrice,
   decodeBookingAddonsWithMeta,
@@ -37,6 +39,8 @@ import {
 if (typeof window !== "undefined") {
   throw new Error("src/lib/booking-actions.ts must only be imported on the server");
 }
+
+const VALID_SET_PREFIXES: readonly SetId[] = ["morning", "day", "evening"];
 
 function safeRevalidateHome(): void {
   try {
@@ -101,6 +105,72 @@ function resolveRowSetIds(row: BookingRecord): SetId[] {
   return sortSetIds(setIdsForTimeRange(row.startTime, row.hours));
 }
 
+interface ParsedGoogleEventRefs {
+  bySet: Map<SetId, string>;
+  legacyIds: string[];
+  rawTokens: string[];
+}
+
+function parseGoogleEventRefs(raw: string | null | undefined): ParsedGoogleEventRefs {
+  const bySet = new Map<SetId, string>();
+  const legacyIds: string[] = [];
+  const rawTokens = (raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (const token of rawTokens) {
+    const eqIdx = token.indexOf("=");
+    if (eqIdx > 0) {
+      const candidateSet = token.slice(0, eqIdx) as SetId;
+      const eventId = token.slice(eqIdx + 1).trim();
+      if (
+        (VALID_SET_PREFIXES as readonly string[]).includes(candidateSet) &&
+        eventId.length > 0
+      ) {
+        bySet.set(candidateSet, eventId);
+        continue;
+      }
+    }
+    legacyIds.push(token);
+  }
+
+  return { bySet, legacyIds, rawTokens };
+}
+
+function serializeGoogleEventRefs(
+  bySet: Map<SetId, string>,
+  legacyIds: string[]
+): string | null {
+  const parts: string[] = [];
+  for (const setId of VALID_SET_PREFIXES) {
+    const evId = bySet.get(setId);
+    if (evId) {
+      parts.push(`${setId}=${evId}`);
+    }
+  }
+  parts.push(...legacyIds);
+  return parts.length > 0 ? parts.join(",") : null;
+}
+
+function extractEventIdFromToken(token: string): string {
+  const eqIdx = token.indexOf("=");
+  if (eqIdx > 0) {
+    const candidateSet = token.slice(0, eqIdx);
+    if ((VALID_SET_PREFIXES as readonly string[]).includes(candidateSet)) {
+      return token.slice(eqIdx + 1).trim();
+    }
+  }
+  return token.trim();
+}
+
+function rowHasMissingCalendarSets(row: BookingRecord): boolean {
+  const rowSets = resolveRowSetIds(row);
+  const parsed = parseGoogleEventRefs(row.googleEventId);
+  if (parsed.legacyIds.length >= rowSets.length) return false;
+  return rowSets.some((setId) => !parsed.bySet.has(setId));
+}
+
 export interface ConfirmWorkflowResult {
   ok: boolean;
   alreadyConfirmed?: boolean;
@@ -112,9 +182,9 @@ export interface ConfirmWorkflowResult {
 }
 
 /**
- * Атомарно подтверждает все сеты заявки в БД и синхронизирует их с Google Календарём.
- * - Идемпотентен: повторный клик (уже confirmed или google_event_id уже записан) не создаёт дублей.
- * - Ошибка Google API не откатывает подтверждение в БД, а возвращает calendarWarning.
+ * Атомарно подтверждает все сеты заявки в БД и синхронизирует их с Google Calendar и Google Sheets.
+ * - Идемпотентен: повторный клик не создаёт дублей, но досоздаёт недостающие сеты при прошлом частичном сбое.
+ * - Ошибка внешнего Google API не откатывает подтверждение в PostgreSQL, а возвращает calendarWarning.
  */
 export async function confirmBookingWorkflow(
   bookingOrGroupId: string,
@@ -147,14 +217,6 @@ export async function confirmBookingWorkflow(
         calendarWarning: null,
       };
     }
-    if (dbRes.code === "migration_missing") {
-      return {
-        ok: false,
-        userMessage:
-          "В Supabase ещё не выполнена SQL-миграция (confirm_booking_group). Выполните скрипт миграции в SQL Editor.",
-        calendarWarning: null,
-      };
-    }
     return {
       ok: false,
       userMessage:
@@ -166,8 +228,10 @@ export async function confirmBookingWorkflow(
   const resolvedGroupId = dbRes.groupId || bookingOrGroupId;
   const rows = await listBookingsByGroup(resolvedGroupId);
 
-  // Идемпотентность: если заявка уже была подтверждена ранее — просто игнорируем без создания дублей
-  if (dbRes.code === "already_confirmed") {
+  const needsMissingCalendarSync =
+    isGoogleCalendarConfigured() && rows.some(rowHasMissingCalendarSets);
+
+  if (dbRes.code === "already_confirmed" && !needsMissingCalendarSync) {
     return {
       ok: true,
       alreadyConfirmed: true,
@@ -180,21 +244,23 @@ export async function confirmBookingWorkflow(
 
   safeRevalidateHome();
 
-  // Синхронизация с Google Календарём (зеркало БД)
   const totalBookingRub = rows.reduce((sum, r) => sum + r.totalRub, 0);
   const { addonsText, setupNote } = summarizeBookingAddons(rows);
   const calendarErrors: string[] = [];
 
   for (const row of rows) {
-    // Дополнительная защита от дублей: если google_event_id уже записан — пропускаем
-    if (row.googleEventId && row.googleEventId.trim().length > 0) {
+    const rowSets = resolveRowSetIds(row);
+    const parsed = parseGoogleEventRefs(row.googleEventId);
+    if (parsed.legacyIds.length >= rowSets.length) {
       continue;
     }
 
-    const rowSets = resolveRowSetIds(row);
-    const createdIds: string[] = [];
-
+    let updated = false;
     for (const setId of rowSets) {
+      if (parsed.bySet.has(setId)) {
+        continue;
+      }
+
       try {
         const eventId = await createCalendarEvent({
           bookingId: getBookingGroupId(row),
@@ -208,26 +274,49 @@ export async function confirmBookingWorkflow(
           setupNote,
           totalRub: totalBookingRub,
         });
-        createdIds.push(eventId);
+        parsed.bySet.set(setId, eventId);
+        updated = true;
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : "ошибка Google Calendar API";
-        console.error("[GoogleCalendar:createError]", resolvedGroupId, setId, msg);
+        console.error(
+          JSON.stringify({
+            scope: "googleCalendar.createError",
+            groupId: resolvedGroupId,
+            setId,
+            message: msg,
+          })
+        );
         calendarErrors.push(msg);
       }
     }
 
-    if (createdIds.length > 0) {
-      const joined = createdIds.join(",");
-      await setBookingGoogleEventId(row.id, joined, { onlyIfEmpty: true });
-      row.googleEventId = joined;
+    if (updated) {
+      const serialized = serializeGoogleEventRefs(
+        parsed.bySet,
+        parsed.legacyIds
+      );
+      await setBookingGoogleEventId(row.id, serialized);
+      row.googleEventId = serialized;
     }
   }
 
-  const uniqueErrors = Array.from(new Set(calendarErrors));
+  const sheetsSync = await syncBookingGroupToGoogleSheets(
+    rows,
+    `Подтвердил: ${actorLabel}`
+  );
+
+  const warnings: string[] = [];
+  if (calendarErrors.length > 0) {
+    const uniqueErrors = Array.from(new Set(calendarErrors));
+    warnings.push(`Календарь не обновился (${uniqueErrors[0]}).`);
+  }
+  if (sheetsSync.warning) {
+    warnings.push(sheetsSync.warning);
+  }
   const calendarWarning =
-    uniqueErrors.length > 0
-      ? `Календарь не обновился (${uniqueErrors[0]}). Бронь в БД сохранена.`
+    warnings.length > 0
+      ? `${warnings.join(" ")} Бронь в БД сохранена.`
       : null;
 
   return {
@@ -251,33 +340,19 @@ export interface CancelWorkflowResult {
 
 /**
  * Переводит бронь в cancelled, открывает слот на сайте, удаляет событие(я)
- * из Google Календаря (404/410 = успех) и чистит google_event_id в БД.
+ * из Google Календаря (404/410 = успех) и очищает google_event_id в БД
+ * строго после подтверждённого удаления каждого события.
  */
 export async function cancelBookingWorkflow(
   bookingOrGroupId: string,
   actorLabel: string
 ): Promise<CancelWorkflowResult> {
-  // Читаем строки заранее на случай, если в памяти или до очистки есть google_event_id
-  const beforeRows = await listBookingsByGroup(bookingOrGroupId);
-  const preEventIds = beforeRows
-    .flatMap((r) => (r.googleEventId ?? "").split(","))
-    .map((s) => s.trim())
-    .filter(Boolean);
-
   const dbRes = await cancelBookingGroupInDb(bookingOrGroupId, actorLabel);
   if (!dbRes.ok) {
     if (dbRes.code === "not_found") {
       return {
         ok: false,
         userMessage: `Заявка ${bookingOrGroupId} не найдена.`,
-        calendarWarning: null,
-      };
-    }
-    if (dbRes.code === "migration_missing") {
-      return {
-        ok: false,
-        userMessage:
-          "В Supabase ещё не выполнена SQL-миграция (cancel_booking_group). Выполните скрипт миграции в SQL Editor.",
         calendarWarning: null,
       };
     }
@@ -291,34 +366,76 @@ export async function cancelBookingWorkflow(
   const resolvedGroupId = dbRes.groupId || bookingOrGroupId;
   safeRevalidateHome();
 
-  const allEventIds = Array.from(
-    new Set([...(dbRes.googleEventIds ?? []), ...preEventIds])
-  );
-
+  const rows = await listBookingsByGroup(resolvedGroupId);
   const calendarErrors: string[] = [];
-  for (const eventId of allEventIds) {
-    try {
-      await deleteCalendarEvent(eventId);
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : "ошибка удаления из Google Календаря";
-      console.error("[GoogleCalendar:deleteError]", resolvedGroupId, eventId, msg);
-      calendarErrors.push(msg);
+  let deletedAnyOrphanedEvent = false;
+
+  for (const row of rows) {
+    const parsed = parseGoogleEventRefs(row.googleEventId);
+    if (parsed.rawTokens.length === 0) {
+      continue;
+    }
+
+    const remainingTokens: string[] = [];
+    for (const token of parsed.rawTokens) {
+      const eventId = extractEventIdFromToken(token);
+      if (!eventId) continue;
+
+      try {
+        await deleteCalendarEvent(eventId);
+        deletedAnyOrphanedEvent = true;
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "ошибка удаления из Google Календаря";
+        console.error(
+          JSON.stringify({
+            scope: "googleCalendar.deleteError",
+            groupId: resolvedGroupId,
+            eventId,
+            message: msg,
+          })
+        );
+        calendarErrors.push(msg);
+        remainingTokens.push(token);
+      }
+    }
+
+    const nextStored =
+      remainingTokens.length > 0 ? remainingTokens.join(",") : null;
+    if (nextStored !== (row.googleEventId ?? null)) {
+      await setBookingGoogleEventId(row.id, nextStored);
+      row.googleEventId = nextStored;
     }
   }
 
-  const calendarWarning =
-    calendarErrors.length > 0
-      ? `Слот открыт на сайте, но событие в Google Календаре не удалилось (${calendarErrors[0]}).`
-      : null;
+  const sheetsSync =
+    dbRes.code !== "already_cancelled" || deletedAnyOrphanedEvent
+      ? await syncBookingGroupToGoogleSheets(rows, `Отменил: ${actorLabel}`)
+      : { synced: false, warning: null };
+
+  const warnings: string[] = [];
+  if (calendarErrors.length > 0) {
+    warnings.push(
+      `Слот открыт на сайте, но событие в Google Календаре не удалилось (${calendarErrors[0]}).`
+    );
+  }
+  if (sheetsSync.warning) {
+    warnings.push(sheetsSync.warning);
+  }
+  const calendarWarning = warnings.length > 0 ? warnings.join(" ") : null;
 
   return {
     ok: true,
-    alreadyCancelled: dbRes.code === "already_cancelled",
+    alreadyCancelled:
+      dbRes.code === "already_cancelled" &&
+      !deletedAnyOrphanedEvent &&
+      calendarErrors.length === 0,
     wasConfirmed: Boolean(dbRes.wasConfirmed),
     groupId: resolvedGroupId,
     userMessage:
-      dbRes.code === "already_cancelled"
+      dbRes.code === "already_cancelled" && !deletedAnyOrphanedEvent
         ? `Заявка ${resolvedGroupId} уже отменена.`
         : `Бронь ${resolvedGroupId} отменена, слот открыт на сайте.`,
     calendarWarning,
@@ -336,9 +453,9 @@ export interface CreateManualBookingInput {
 }
 
 /**
- * «Закрыть слот вручную» из /admin (для броней по телефону):
+ * «Закрыть слот вручную» из /admin или Telegram:
  * создаёт confirmed-бронь в БД с атомарной проверкой конфликтов по всем сетам
- * и сразу отправляет событие(я) в Google Календарь.
+ * и сразу синхронизирует её с Google Calendar и Google Sheets.
  */
 export async function createManualConfirmedBookingWorkflow(
   input: CreateManualBookingInput,
@@ -386,7 +503,6 @@ export async function createManualConfirmedBookingWorkflow(
   const note = (input.note ?? "").trim().slice(0, 300);
   const createdAt = new Date().toISOString();
 
-  // Распределяем итог по пулам (например, если выбраны Утро + Вечер с разрывом)
   const perSetRate = breakdown.addonLines
     .filter((l) => l.option.billingMode === "per_set")
     .reduce((s, l) => s + l.option.price, 0);
@@ -400,53 +516,49 @@ export async function createManualConfirmedBookingWorkflow(
   const sumSecondary = nonPrimaryShares.reduce((a, b) => a + b, 0);
   const primaryTotal = Math.max(0, breakdown.grandTotal - sumSecondary);
 
-  const insertedIds: string[] = [];
+  const recordsToInsert: BookingRecord[] = breakdown.pools.map((pool, idx) => {
+    const rowId =
+      breakdown.pools.length === 1
+        ? baseBookingId
+        : `${baseBookingId}-${idx + 1}`;
+    const rowTotal = idx === 0 ? primaryTotal : nonPrimaryShares[idx - 1];
+
+    const encodedAddons = encodeBookingAddonsWithMeta({
+      addonIds,
+      poolSetIds: pool.setIds,
+      groupId: breakdown.pools.length > 1 ? baseBookingId : undefined,
+      totalSetsInBooking: breakdown.totalSets,
+      setupNote: idx === 0 && note ? note : undefined,
+    });
+
+    return {
+      id: rowId,
+      groupId: baseBookingId,
+      source: "manual",
+      hallId: input.hallId,
+      date: pool.date,
+      startTime: pool.startTime,
+      hours: pool.hours,
+      guests: 15,
+      seating: input.hallId === "maly" ? "negotiations" : "theater",
+      addons: encodedAddons,
+      printItems: [],
+      payerType: "individual",
+      inn: null,
+      companyName: null,
+      customerName,
+      customerPhone,
+      contactMethod: "call",
+      totalRub: rowTotal,
+      status: "pending",
+      eventSlug: null,
+      createdAt,
+    };
+  });
+
   try {
-    for (let idx = 0; idx < breakdown.pools.length; idx++) {
-      const pool = breakdown.pools[idx];
-      const rowId =
-        breakdown.pools.length === 1
-          ? baseBookingId
-          : `${baseBookingId}-${idx + 1}`;
-      const rowTotal = idx === 0 ? primaryTotal : nonPrimaryShares[idx - 1];
-
-      const encodedAddons = encodeBookingAddonsWithMeta({
-        addonIds,
-        poolSetIds: pool.setIds,
-        groupId: breakdown.pools.length > 1 ? baseBookingId : undefined,
-        totalSetsInBooking: breakdown.totalSets,
-        setupNote: idx === 0 && note ? note : undefined,
-      });
-
-      await insertBookingStrict({
-        id: rowId,
-        groupId: baseBookingId,
-        source: "manual",
-        hallId: input.hallId,
-        date: pool.date,
-        startTime: pool.startTime,
-        hours: pool.hours,
-        guests: 15,
-        seating: input.hallId === "maly" ? "negotiations" : "theater",
-        addons: encodedAddons,
-        printItems: [],
-        payerType: "individual",
-        inn: null,
-        companyName: null,
-        customerName,
-        customerPhone,
-        contactMethod: "call",
-        totalRub: rowTotal,
-        status: "pending",
-        eventSlug: null,
-        createdAt,
-      });
-      insertedIds.push(rowId);
-    }
+    await createBookingsGroup(recordsToInsert);
   } catch (err) {
-    for (const id of insertedIds) {
-      await deleteBookingById(id);
-    }
     return {
       ok: false,
       userMessage:
@@ -457,10 +569,7 @@ export async function createManualConfirmedBookingWorkflow(
 
   const confirmed = await confirmBookingWorkflow(baseBookingId, actorLabel);
   if (!confirmed.ok) {
-    // Если слот оказался занят — удаляем черновик, чтобы не оставлять ложный pending-холд
-    for (const id of insertedIds) {
-      await deleteBookingById(id);
-    }
+    await deleteBookingsByGroup(baseBookingId).catch(() => {});
     safeRevalidateHome();
     return confirmed;
   }

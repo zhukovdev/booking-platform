@@ -7,7 +7,11 @@ import {
   verifySameOriginRequest,
 } from "@/lib/admin-auth";
 import { generateBookingId } from "@/lib/booking-id";
-import { checkRateLimit, resetAllRateLimits } from "@/lib/rate-limit";
+import {
+  checkRateLimit,
+  getClientIp,
+  resetAllRateLimits,
+} from "@/lib/rate-limit";
 import {
   deriveTelegramWebhookSecret,
   verifyTelegramSecretHeader,
@@ -23,7 +27,7 @@ describe("security primitives", () => {
     const seen = new Set<string>();
     for (let i = 0; i < 5000; i += 1) {
       const id = generateBookingId("site");
-      expect(id).toMatch(/^SH8-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/);
+      expect(id).toMatch(/^BKG-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/);
       expect(seen.has(id)).toBe(false);
       seen.add(id);
 
@@ -33,7 +37,7 @@ describe("security primitives", () => {
     }
 
     const manualId = generateBookingId("manual");
-    expect(manualId).toMatch(/^SH8-M[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/);
+    expect(manualId).toMatch(/^BKG-M[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/);
   });
 
   it("issues HMAC-signed admin session tokens, rejects tampering/expiry, and invalidates on password rotation", () => {
@@ -68,10 +72,9 @@ describe("security primitives", () => {
     expect(verifyAdminPassword("0008").ok).toBe(false);
   });
 
-  it("refuses fallback password in production when Supabase is configured", () => {
+  it("refuses fallback password unconditionally in production", () => {
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("SUPABASE_URL", "https://project.supabase.co");
-    vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "service-role-secret");
+    vi.stubEnv("DATABASE_URL", "");
     vi.stubEnv("ADMIN_PASSWORD", "");
     vi.stubEnv("ADMIN_PASSWORD_SHA256", "");
 
@@ -120,5 +123,27 @@ describe("security primitives", () => {
 
     // Allowed again after window expires
     expect(checkRateLimit("test", "1.2.3.4", cfg, 62_000).allowed).toBe(true);
+  });
+
+  it("reads client IP strictly from Nginx x-real-ip and ignores spoofed Vercel/Cloudflare headers", () => {
+    const spoofedReq = new Request("https://example.com/api/admin", {
+      method: "POST",
+      headers: {
+        "x-vercel-forwarded-for": "198.51.100.10",
+        "cf-connecting-ip": "198.51.100.20",
+        "x-forwarded-for": "198.51.100.30",
+        "x-real-ip": "203.0.113.7",
+      },
+    });
+    expect(getClientIp(spoofedReq)).toBe("203.0.113.7");
+
+    const withoutRealIp = new Request("https://example.com/api/admin", {
+      method: "POST",
+      headers: {
+        "x-vercel-forwarded-for": "198.51.100.10",
+        "x-forwarded-for": "198.51.100.30",
+      },
+    });
+    expect(getClientIp(withoutRealIp)).toBe("local");
   });
 });

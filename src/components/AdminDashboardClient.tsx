@@ -50,8 +50,8 @@ export function AdminDashboardClient() {
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<"bookings" | "vip">("bookings");
-  const [storageMode, setStorageMode] = useState<"supabase" | "memory">(
-    "memory"
+  const [storageMode, setStorageMode] = useState<"postgres" | "unavailable">(
+    "postgres"
   );
   const [gcalConfigured, setGcalConfigured] = useState(false);
   const [printPackEnabled, setPrintPackEnabled] = useState(true);
@@ -68,10 +68,9 @@ export function AdminDashboardClient() {
     text: string;
   } | null>(null);
 
-  // Telegram live setup state
+  // Telegram live setup state (token strictly in server .env)
   const [tgConfigured, setTgConfigured] = useState(false);
   const [tgMaskedToken, setTgMaskedToken] = useState("");
-  const [tgTokenInput, setTgTokenInput] = useState("");
   const [tgChatId, setTgChatId] = useState("");
   const [tgBusy, setTgBusy] = useState(false);
   const [tgStatusMsg, setTgStatusMsg] = useState<{
@@ -122,10 +121,16 @@ export function AdminDashboardClient() {
         setAuthenticated(false);
         return;
       }
+      if (res.status === 503) {
+        setStorageMode("unavailable");
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         setAuthenticated(true);
-        setStorageMode(data.storageMode === "supabase" ? "supabase" : "memory");
+        setStorageMode(
+          data.storageMode === "postgres" ? "postgres" : "unavailable"
+        );
         setGcalConfigured(Boolean(data.googleCalendar?.configured));
         setPrintPackEnabled(Boolean(data.printPackEnabled));
         setBookings(data.bookings ?? []);
@@ -202,7 +207,6 @@ export function AdminDashboardClient() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "detect_chat_id",
-          botToken: tgTokenInput,
         }),
       });
       const data = await res.json();
@@ -216,7 +220,6 @@ export function AdminDashboardClient() {
       setTgChatId(String(data.chatId));
       setTgConfigured(true);
       if (data.maskedToken) setTgMaskedToken(String(data.maskedToken));
-      setTgTokenInput("");
       setTgStatusMsg({
         ok: true,
         text: `Найден и сохранён чат: ${data.chatTitle} (ID ${data.chatId}). Можете нажать «Сохранить и тест» для проверочного сообщения.`,
@@ -236,7 +239,6 @@ export function AdminDashboardClient() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "save_telegram",
-          botToken: tgTokenInput,
           chatId: tgChatId,
           sendTest: true,
           origin: window.location.origin,
@@ -251,7 +253,6 @@ export function AdminDashboardClient() {
         return;
       }
 
-      setTgTokenInput("");
       setTgConfigured(Boolean(data.chatId));
       if (data.chatId) setTgChatId(String(data.chatId));
       if (data.maskedToken) setTgMaskedToken(String(data.maskedToken));
@@ -553,7 +554,7 @@ export function AdminDashboardClient() {
         </form>
 
         <div className="py-4 text-center text-xs text-muted">
-          Supabase Cloud + Telegram Bot Integration
+          PostgreSQL + Telegram Bot Integration
         </div>
       </div>
     );
@@ -586,17 +587,17 @@ export function AdminDashboardClient() {
           <div className="flex items-center gap-2.5">
             <span
               className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] border ${
-                storageMode === "supabase"
+                storageMode === "postgres"
                   ? "border-success/40 bg-success/10 text-success"
-                  : "border-hairline bg-subtle text-muted"
+                  : "border-hairline bg-subtle text-accent"
               }`}
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
-                  storageMode === "supabase" ? "bg-success" : "bg-accent"
+                  storageMode === "postgres" ? "bg-success" : "bg-accent"
                 }`}
               />
-              {storageMode === "supabase" ? "Supabase" : "Демо-память"}
+              {storageMode === "postgres" ? "PostgreSQL" : "БД недоступна"}
             </span>
             <span
               className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] border ${
@@ -1230,8 +1231,9 @@ export function AdminDashboardClient() {
                     Telegram-бот (заявки, КП и VIP-подтверждения)
                   </h2>
                   <p className="mt-1 text-xs text-muted">
-                    На боевом домене Vercel адрес Webhook собирается и
-                    подключается автоматически при сохранении.
+                    Токен бота задаётся в серверном .env (TELEGRAM_BOT_TOKEN).
+                    При сохранении Chat ID адрес HTTPS Webhook регистрируется
+                    автоматически.
                   </p>
                 </div>
                 {tgConfigured ? (
@@ -1251,23 +1253,12 @@ export function AdminDashboardClient() {
                 className="mt-5 grid grid-cols-1 lg:grid-cols-12 gap-3 items-end"
               >
                 <div className="lg:col-span-5">
-                  <label className="block text-xs text-muted mb-1">
-                    Токен бота от @BotFather{" "}
-                    {tgMaskedToken && `(сохранён: ${tgMaskedToken})`}
-                  </label>
-                  <input
-                    type="text"
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder={
-                      tgMaskedToken
-                        ? "Токен уже сохранён (вставьте новый при замене)"
-                        : "123456789:AAF..."
-                    }
-                    value={tgTokenInput}
-                    onChange={(e) => setTgTokenInput(e.target.value)}
-                    className="w-full h-10 px-3 border border-hairline bg-canvas/40 text-xs font-mono text-ink rounded-[2px]"
-                  />
+                  <span className="block text-xs text-muted mb-1">
+                    Токен бота (TELEGRAM_BOT_TOKEN в .env)
+                  </span>
+                  <div className="w-full h-10 px-3 border border-hairline bg-subtle/60 text-xs font-mono text-muted rounded-[2px] flex items-center">
+                    {tgMaskedToken || "Не задан в серверном .env"}
+                  </div>
                 </div>
 
                 <div className="lg:col-span-4">
@@ -1352,7 +1343,7 @@ export function AdminDashboardClient() {
                   <input
                     type="text"
                     required
-                    placeholder="ООО «Вектор» — Анна Иванова"
+                    placeholder="ООО «Пример» — Анна Иванова"
                     value={vipClientName}
                     onChange={(e) => setVipClientName(e.target.value)}
                     className="w-full h-10 px-3 border border-hairline bg-canvas/40 text-sm text-ink rounded-[2px]"
@@ -1440,8 +1431,8 @@ export function AdminDashboardClient() {
                     <p className="text-xs text-accent">{vipError}</p>
                   ) : (
                     <span className="text-xs text-muted">
-                      Ссылка сразу сохраняется в Supabase и готова к отправке в
-                      мессенджер.
+                      Ссылка сразу сохраняется в PostgreSQL и готова к отправке
+                      в мессенджер.
                     </span>
                   )}
                   <button

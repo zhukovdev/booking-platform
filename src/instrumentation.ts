@@ -4,15 +4,14 @@
  * На Vercel (NODE_ENV === "production") этот поллер НЕ запускается — там работает /api/telegram/webhook.
  */
 declare global {
-  // eslint-disable-next-line no-var
-  var __sh8TelegramDevPollerStarted: boolean | undefined;
+  var __bkgTelegramDevPollerStarted: boolean | undefined;
 }
 
 export async function register() {
   if (process.env.NEXT_RUNTIME === "edge") return;
   if (process.env.NODE_ENV !== "development") return;
-  if (globalThis.__sh8TelegramDevPollerStarted) return;
-  globalThis.__sh8TelegramDevPollerStarted = true;
+  if (globalThis.__bkgTelegramDevPollerStarted) return;
+  globalThis.__bkgTelegramDevPollerStarted = true;
 
   const { getTelegramConfig } = await import("@/lib/db");
   const { processTelegramUpdate } = await import("@/lib/telegram");

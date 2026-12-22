@@ -9,7 +9,7 @@ export function deriveTelegramWebhookSecret(botToken: string): string {
   if (explicit) return explicit;
 
   return createHmac("sha256", botToken.trim())
-    .update("sh8-telegram-webhook-secret-v1", "utf8")
+    .update("bkg-telegram-webhook-secret-v1", "utf8")
     .digest("hex")
     .slice(0, 48);
 }

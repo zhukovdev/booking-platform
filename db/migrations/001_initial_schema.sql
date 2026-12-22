@@ -1,33 +1,32 @@
 -- ============================================================================
--- ПЛОЩАДКА (example.com) — Единая схема базы данных Supabase
--- Вставьте этот файл целиком в Supabase Dashboard -> SQL Editor -> Run
+-- 001_initial_schema.sql — Чистая схема PostgreSQL 16 для «Площадка»
+-- Без зависимостей от Supabase / PostgREST / RLS-ролей и без демо-данных.
+-- Примечание: gen_random_uuid() встроена в ядро PostgreSQL 13+ (pgcrypto не нужен).
 -- ============================================================================
 
-create extension if not exists pgcrypto;
-
 -- 1. Заявки на бронирование залов
-create table if not exists public.bookings (
+create table if not exists bookings (
   id text primary key,
+  group_id text not null,
+  source text not null default 'site' check (source in ('site', 'manual')),
   hall_id text not null,
   date text not null,
   start_time text not null,
-  hours integer not null,
-  guests integer not null default 18,
+  hours integer not null check (hours > 0),
+  guests integer not null default 18 check (guests > 0),
   seating text not null,
   addons_json jsonb not null default '[]'::jsonb,
   print_items_json jsonb not null default '[]'::jsonb,
-  payer_type text not null default 'individual',
+  payer_type text not null default 'individual' check (payer_type in ('individual', 'company')),
   inn text,
   company_name text,
   customer_name text not null,
   customer_phone text not null,
-  contact_method text not null default 'telegram',
-  total_rub integer not null,
-  status text not null default 'pending',
+  contact_method text not null default 'telegram' check (contact_method in ('telegram', 'whatsapp', 'call')),
+  total_rub integer not null check (total_rub >= 0),
+  status text not null default 'pending' check (status in ('pending', 'confirmed', 'cancelled')),
   event_slug text,
   google_event_id text,
-  group_id text,
-  source text not null default 'site',
   confirmed_at timestamptz,
   confirmed_by text,
   cancelled_at timestamptz,
@@ -36,17 +35,23 @@ create table if not exists public.bookings (
 );
 
 create index if not exists idx_bookings_hall_date
-  on public.bookings (hall_id, date, status);
+  on bookings (hall_id, date, status);
 
 create index if not exists idx_bookings_group_id
-  on public.bookings (group_id);
+  on bookings (group_id);
+
+create index if not exists idx_bookings_status_date
+  on bookings (status, date);
+
+create index if not exists idx_bookings_created_at
+  on bookings (created_at desc);
 
 create unique index if not exists uq_bookings_confirmed_hall_date_start
-  on public.bookings (hall_id, date, start_time)
+  on bookings (hall_id, date, start_time)
   where status = 'confirmed';
 
--- 1a. Слоты броней (зал + дата + сет) и частичный UNIQUE-индекс для confirmed
-create or replace function public.booking_row_set_ids(p_start_time text, p_hours numeric)
+-- 1a. Маппинг интервала брони в сеты (morning 09–14, day 14–19, evening 19–23)
+create or replace function booking_row_set_ids(p_start_time text, p_hours numeric)
 returns text[]
 language sql
 immutable
@@ -68,8 +73,9 @@ as $$
   ) t
 $$;
 
-create table if not exists public.booking_slots (
-  booking_id text not null references public.bookings(id) on delete cascade,
+-- 1b. Таблица слотов броней и частичный UNIQUE-замок для confirmed
+create table if not exists booking_slots (
+  booking_id text not null references bookings(id) on delete cascade,
   hall_id text not null,
   date text not null,
   set_id text not null check (set_id in ('morning', 'day', 'evening')),
@@ -79,13 +85,13 @@ create table if not exists public.booking_slots (
 );
 
 create unique index if not exists uq_booking_slots_confirmed_hall_date_set
-  on public.booking_slots (hall_id, date, set_id)
+  on booking_slots (hall_id, date, set_id)
   where status = 'confirmed';
 
 create index if not exists idx_booking_slots_hall_date
-  on public.booking_slots (hall_id, date);
+  on booking_slots (hall_id, date);
 
-create or replace function public.sync_booking_slots()
+create or replace function sync_booking_slots()
 returns trigger
 language plpgsql
 as $$
@@ -99,27 +105,27 @@ begin
     return new;
   end if;
 
-  delete from public.booking_slots where booking_id = new.id;
+  delete from booking_slots where booking_id = new.id;
 
   if new.status in ('pending', 'confirmed', 'cancelled') then
-    insert into public.booking_slots (booking_id, hall_id, date, set_id, status)
+    insert into booking_slots (booking_id, hall_id, date, set_id, status)
     select new.id, new.hall_id, new.date, s.set_id, new.status
-    from unnest(public.booking_row_set_ids(new.start_time, new.hours)) as s(set_id);
+    from unnest(booking_row_set_ids(new.start_time, new.hours)) as s(set_id);
   end if;
 
   return new;
 end;
 $$;
 
-drop trigger if exists trg_bookings_sync_slots on public.bookings;
+drop trigger if exists trg_bookings_sync_slots on bookings;
 create trigger trg_bookings_sync_slots
   after insert or update of status, hall_id, date, start_time, hours
-  on public.bookings
+  on bookings
   for each row
-  execute function public.sync_booking_slots();
+  execute function sync_booking_slots();
 
--- 2. Ручные блокировки слотов администратором (телефонные брони)
-create table if not exists public.manual_blocks (
+-- 2. Ручные часовые блокировки слотов администратором
+create table if not exists manual_blocks (
   id bigint generated always as identity primary key,
   hall_id text not null,
   date text not null,
@@ -130,17 +136,17 @@ create table if not exists public.manual_blocks (
 );
 
 create index if not exists idx_manual_blocks_hall_date
-  on public.manual_blocks (hall_id, date);
+  on manual_blocks (hall_id, date);
 
--- 3. Настройки площадки, админки и Telegram-бота
-create table if not exists public.settings (
+-- 3. Несекретные настройки площадки (без хранения токенов/ключей)
+create table if not exists settings (
   key text primary key,
   value text not null,
   updated_at timestamptz not null default now()
 );
 
--- 4. Журнал сформированных коммерческих предложений (КП для руководителя)
-create table if not exists public.proposal_logs (
+-- 4. Журнал сформированных коммерческих предложений (КП)
+create table if not exists proposal_logs (
   id uuid primary key default gen_random_uuid(),
   hall_id text not null,
   event_date text not null,
@@ -157,10 +163,13 @@ create table if not exists public.proposal_logs (
   created_at timestamptz not null default now()
 );
 
+create index if not exists idx_proposal_logs_created_at
+  on proposal_logs (created_at desc);
+
 -- 5. Публичные страницы-приглашения для гостей арендатора (/event/[slug])
-create table if not exists public.guest_events (
+create table if not exists guest_events (
   slug text primary key,
-  booking_id text references public.bookings(id) on delete set null,
+  booking_id text references bookings(id) on delete set null,
   title text not null,
   hall_id text not null,
   event_date text not null,
@@ -170,8 +179,11 @@ create table if not exists public.guest_events (
   created_at timestamptz not null default now()
 );
 
+create index if not exists idx_guest_events_booking_id
+  on guest_events (booking_id);
+
 -- 6. Персональные VIP-предложения от площадки (/offer/[slug])
-create table if not exists public.vip_offers (
+create table if not exists vip_offers (
   slug text primary key,
   client_name text not null,
   hall_id text not null,
@@ -179,31 +191,17 @@ create table if not exists public.vip_offers (
   custom_price_rub integer not null,
   comment text,
   valid_until text not null,
-  status text not null default 'sent',
+  status text not null default 'sent' check (status in ('sent', 'accepted')),
   client_contact text,
   accepted_at timestamptz,
   created_at timestamptz not null default now()
 );
 
--- ============================================================================
--- Безопасность: включаем RLS на всех таблицах
--- Доступ осуществляется исключительно на сервере через SUPABASE_SERVICE_ROLE_KEY
--- ============================================================================
-alter table public.bookings enable row level security;
-alter table public.booking_slots enable row level security;
-alter table public.manual_blocks enable row level security;
-alter table public.settings enable row level security;
-alter table public.proposal_logs enable row level security;
-alter table public.guest_events enable row level security;
-alter table public.vip_offers enable row level security;
+create index if not exists idx_vip_offers_created_at
+  on vip_offers (created_at desc);
 
--- Явно выдаём права роли service_role (необходимо при использовании Secret keys)
-grant usage on schema public to service_role;
-grant all on all tables in schema public to service_role;
-grant all on all sequences in schema public to service_role;
-
--- Атомарные функции подтверждения и отмены броней
-create or replace function public.confirm_booking_group(
+-- 7. Атомарное транзакционное подтверждение и отмена групп сетов заявки
+create or replace function confirm_booking_group(
   p_group_id text,
   p_actor text default null
 )
@@ -221,7 +219,7 @@ declare
 begin
   select coalesce(b.group_id, b.id)
     into v_group_id
-  from public.bookings b
+  from bookings b
   where b.group_id = p_group_id or b.id = p_group_id
   order by b.id
   limit 1;
@@ -231,7 +229,7 @@ begin
   end if;
 
   perform 1
-  from public.bookings b
+  from bookings b
   where coalesce(b.group_id, b.id) = v_group_id
   for update;
 
@@ -239,7 +237,7 @@ begin
          count(*) filter (where b.status = 'pending'),
          count(*) filter (where b.status = 'cancelled')
     into v_total, v_pending, v_cancelled
-  from public.bookings b
+  from bookings b
   where coalesce(b.group_id, b.id) = v_group_id;
 
   if v_total = 0 then
@@ -259,15 +257,15 @@ begin
     into v_conflict
   from (
     select b.hall_id, b.date,
-           unnest(public.booking_row_set_ids(b.start_time, b.hours)) as set_id
-    from public.bookings b
+           unnest(booking_row_set_ids(b.start_time, b.hours)) as set_id
+    from bookings b
     where coalesce(b.group_id, b.id) = v_group_id
       and b.status = 'pending'
   ) w
-  join public.booking_slots s
+  join booking_slots s
     on s.hall_id = w.hall_id and s.date = w.date and s.set_id = w.set_id
    and s.status = 'confirmed'
-  join public.bookings o on o.id = s.booking_id
+  join bookings o on o.id = s.booking_id
   where coalesce(o.group_id, o.id) <> v_group_id
   order by w.date, w.set_id
   limit 1;
@@ -289,12 +287,12 @@ begin
     into v_block
   from (
     select b.hall_id, b.date,
-           unnest(public.booking_row_set_ids(b.start_time, b.hours)) as set_id
-    from public.bookings b
+           unnest(booking_row_set_ids(b.start_time, b.hours)) as set_id
+    from bookings b
     where coalesce(b.group_id, b.id) = v_group_id
       and b.status = 'pending'
   ) w
-  join public.manual_blocks m
+  join manual_blocks m
     on m.hall_id = w.hall_id and m.date = w.date
    and m.start_hour < (case w.set_id when 'morning' then 14 when 'day' then 19 else 23 end)
    and m.end_hour   > (case w.set_id when 'morning' then 9  when 'day' then 14 else 19 end)
@@ -314,7 +312,7 @@ begin
   end if;
 
   begin
-    update public.bookings b
+    update bookings b
     set status = 'confirmed',
         confirmed_at = v_now,
         confirmed_by = p_actor,
@@ -328,14 +326,14 @@ begin
       into v_conflict
     from (
       select b.hall_id, b.date,
-             unnest(public.booking_row_set_ids(b.start_time, b.hours)) as set_id
-      from public.bookings b
+             unnest(booking_row_set_ids(b.start_time, b.hours)) as set_id
+      from bookings b
       where coalesce(b.group_id, b.id) = v_group_id
     ) w
-    join public.booking_slots s
+    join booking_slots s
       on s.hall_id = w.hall_id and s.date = w.date and s.set_id = w.set_id
      and s.status = 'confirmed'
-    join public.bookings o on o.id = s.booking_id
+    join bookings o on o.id = s.booking_id
     where coalesce(o.group_id, o.id) <> v_group_id
     limit 1;
 
@@ -351,11 +349,16 @@ begin
     );
   end;
 
-  return jsonb_build_object('ok', true, 'code', 'confirmed', 'group_id', v_group_id, 'confirmed_at', v_now);
+  return jsonb_build_object(
+    'ok', true,
+    'code', 'confirmed',
+    'group_id', v_group_id,
+    'confirmed_at', v_now
+  );
 end;
 $$;
 
-create or replace function public.cancel_booking_group(
+create or replace function cancel_booking_group(
   p_group_id text,
   p_actor text default null
 )
@@ -371,7 +374,7 @@ declare
 begin
   select coalesce(b.group_id, b.id)
     into v_group_id
-  from public.bookings b
+  from bookings b
   where b.group_id = p_group_id or b.id = p_group_id
   order by b.id
   limit 1;
@@ -381,16 +384,19 @@ begin
   end if;
 
   perform 1
-  from public.bookings b
+  from bookings b
   where coalesce(b.group_id, b.id) = v_group_id
   for update;
 
   select count(*),
          count(*) filter (where b.status <> 'cancelled'),
          count(*) filter (where b.status = 'confirmed'),
-         coalesce(array_agg(b.google_event_id) filter (where b.google_event_id is not null and b.google_event_id <> ''), '{}'::text[])
+         coalesce(
+           array_agg(b.google_event_id) filter (where b.google_event_id is not null and b.google_event_id <> ''),
+           '{}'::text[]
+         )
     into v_total, v_active, v_confirmed, v_event_ids
-  from public.bookings b
+  from bookings b
   where coalesce(b.group_id, b.id) = v_group_id;
 
   if v_total = 0 then
@@ -398,10 +404,15 @@ begin
   end if;
 
   if v_active = 0 and cardinality(v_event_ids) = 0 then
-    return jsonb_build_object('ok', true, 'code', 'already_cancelled', 'group_id', v_group_id, 'google_event_ids', '[]'::jsonb);
+    return jsonb_build_object(
+      'ok', true,
+      'code', 'already_cancelled',
+      'group_id', v_group_id,
+      'google_event_ids', '[]'::jsonb
+    );
   end if;
 
-  update public.bookings b
+  update bookings b
   set status = 'cancelled',
       google_event_id = null,
       cancelled_at = coalesce(b.cancelled_at, now()),
@@ -418,72 +429,7 @@ begin
 end;
 $$;
 
-revoke all on function public.confirm_booking_group(text, text) from public, anon, authenticated;
-revoke all on function public.cancel_booking_group(text, text) from public, anon, authenticated;
-grant execute on function public.confirm_booking_group(text, text) to service_role;
-grant execute on function public.cancel_booking_group(text, text) to service_role;
-grant execute on function public.booking_row_set_ids(text, numeric) to service_role;
-
--- ============================================================================
--- Базовые настройки и демо-данные (Seed для /event/demo и /offer/demo)
--- ============================================================================
-
-insert into public.settings (key, value)
+-- 8. Базовая несекретная настройка витрины
+insert into settings (key, value)
 values ('enable_print_pack', 'true')
-on conflict (key) do update set value = excluded.value;
-
-insert into public.guest_events (
-  slug,
-  booking_id,
-  title,
-  hall_id,
-  event_date,
-  start_time,
-  end_time,
-  organizer_note
-)
-values (
-  'demo',
-  null,
-  'Стратегическая сессия совета директоров и партнёров',
-  'alpha',
-  to_char((current_date + interval '7 days'), 'YYYY-MM-DD'),
-  '09:00',
-  '19:00',
-  'Сбор участников с 09:00 на 2 этаже исторического здания на ул. Примерная, 1.'
-)
-on conflict (slug) do update set
-  title = excluded.title,
-  hall_id = excluded.hall_id,
-  event_date = excluded.event_date,
-  start_time = excluded.start_time,
-  end_time = excluded.end_time,
-  organizer_note = excluded.organizer_note;
-
-insert into public.vip_offers (
-  slug,
-  client_name,
-  hall_id,
-  duration_label,
-  custom_price_rub,
-  comment,
-  valid_until,
-  status
-)
-values (
-  'demo',
-  'ГК «Развитие» — Алексей Морозов',
-  'beta',
-  'Зал «Бета» (60 м², до 50 гостей) · Полный день: 3 сета (09:00–23:00)',
-  27000,
-  'Индивидуальные условия при аренде от 3 сетов: подключение к Wi-Fi, проектор с экраном на все сеты, финальный клининг и парковка во дворе для спикера уже включены в фиксированную стоимость.',
-  to_char((current_date + interval '5 days'), 'YYYY-MM-DD'),
-  'sent'
-)
-on conflict (slug) do update set
-  client_name = excluded.client_name,
-  hall_id = excluded.hall_id,
-  duration_label = excluded.duration_label,
-  custom_price_rub = excluded.custom_price_rub,
-  comment = excluded.comment,
-  valid_until = excluded.valid_until;
+on conflict (key) do nothing;

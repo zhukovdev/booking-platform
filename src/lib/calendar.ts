@@ -64,7 +64,7 @@ export function buildIcsContent(ev: CalendarEventInput): string {
   return [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
-    "PRODID:-//Shchepkina 8//example.com//RU",
+    "PRODID:-//Booking Platform//example.com//RU",
     "CALSCALE:GREGORIAN",
     ...vevents,
     "END:VCALENDAR",

@@ -104,7 +104,7 @@ export function ProposalModal({
                 {SITE_CONTACTS.brand}
               </p>
               <p className="mt-1 text-xs text-muted">
-                Историческое здание в центре города · залы для встреч и
+                Исторический историческое здание в центре города · залы для встреч и
                 мероприятий
               </p>
               <p className="mt-0.5 text-xs text-muted tabular-nums">
